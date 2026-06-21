@@ -1,5 +1,5 @@
 import SwiftUI
-import CodeIslandCore
+import AgentNotifierCore
 
 /// PiBot — Pi / Oh My Pi mascot, a tiny teal terminal with a pixel π face.
 /// Deep teal shell + cyan highlights so it reads as Pi without defaulting to “generic green CLI”.

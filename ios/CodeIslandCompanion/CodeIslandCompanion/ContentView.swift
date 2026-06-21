@@ -207,7 +207,7 @@ private struct DiscoveryFill: View {
             DividerLine()
                 .padding(.top, 2)
 
-            Text("保持 iPhone 与 Mac 在同一网络，CodeIsland 会持续同步当前状态。")
+            Text("保持 iPhone 与 Mac 在同一网络，Agent Notifier 会持续同步当前状态。")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.42))
                 .multilineTextAlignment(.center)
@@ -306,7 +306,7 @@ private struct LiveIslandCard: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     MorphText(
-                        text: state.source.isEmpty ? "CodeIsland" : state.source.uppercased(),
+                        text: state.source.isEmpty ? "Agent Notifier" : state.source.uppercased(),
                         font: .system(size: 15, weight: .bold, design: .rounded),
                         color: .white
                     )
@@ -359,7 +359,7 @@ private struct LiveIslandCard: View {
         .overlay(IslandShellShape().stroke(Color.white.opacity(0.08), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("CodeIsland 状态")
+        .accessibilityLabel("Agent Notifier 状态")
         .accessibilityIdentifier("companion.statusCard")
     }
 }
@@ -444,7 +444,7 @@ private struct DiscoveryIsland: View {
                     HStack(spacing: 10) {
                         ProgressView()
                             .tint(.green)
-                        Text(connection.browsing ? "正在搜索附近的 CodeIsland" : "搜索已停止")
+                        Text(connection.browsing ? "正在搜索附近的 Agent Notifier" : "搜索已停止")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white.opacity(0.72))
                         Spacer()
@@ -689,7 +689,7 @@ private struct StandByIsland: View {
 
                     VStack(alignment: .leading, spacing: 5) {
                         MorphText(
-                            text: sessions.count > 1 ? "CODE ISLAND" : (state.source.isEmpty ? "CODEISLAND" : state.source.uppercased()),
+                            text: sessions.count > 1 ? "AGENT NOTIFIER" : (state.source.isEmpty ? "AGENT NOTIFIER" : state.source.uppercased()),
                             font: .system(size: 32, weight: .black, design: .rounded),
                             color: .white
                         )
@@ -704,7 +704,7 @@ private struct StandByIsland: View {
                 MorphText(
                     text: CompanionDisplayText.message(state.messages.last?.text)
                         ?? CompanionDisplayText.workspace(state.workspaceName)
-                        ?? "CodeIsland 已连接",
+                        ?? "Agent Notifier 已连接",
                     font: .system(size: 24, weight: .medium, design: .rounded),
                     color: .white.opacity(0.82),
                     lineLimit: 4

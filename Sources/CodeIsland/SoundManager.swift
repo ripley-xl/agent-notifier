@@ -84,7 +84,7 @@ class SoundManager {
     /// Load a WAV from the SPM resource bundle
     private func loadSound(_ name: String) -> NSSound? {
         // SPM generates Bundle.appModule for resource bundles
-        // Resources are inside CodeIsland_CodeIsland.bundle/Resources/
+        // Resources are inside AgentNotifier_AgentNotifier.bundle/Resources/
         if let url = Bundle.appModule.url(forResource: name, withExtension: "wav", subdirectory: "Resources") {
             return NSSound(contentsOf: url, byReference: false)
         }

@@ -2,8 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "CodeIsland",
+    name: "AgentNotifier",
     platforms: [.macOS(.v14)],
+    products: [
+        .executable(name: "agent-notifier", targets: ["AgentNotifier"]),
+        .executable(name: "agent-notifier-bridge", targets: ["codeisland-bridge"]),
+        .executable(name: "codeisland-bridge", targets: ["codeisland-bridge"]),
+    ],
     dependencies: [
         // Sparkle — auto-update framework. Pinned to 2.6+ for stable
         // SPUStandardUpdaterController + ed25519 signature verification.
@@ -12,13 +17,13 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "CodeIslandCore",
+            name: "AgentNotifierCore",
             path: "Sources/CodeIslandCore"
         ),
         .executableTarget(
-            name: "CodeIsland",
+            name: "AgentNotifier",
             dependencies: [
-                "CodeIslandCore",
+                "AgentNotifierCore",
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "Yams", package: "Yams"),
             ],
@@ -29,18 +34,18 @@ let package = Package(
         ),
         .executableTarget(
             name: "codeisland-bridge",
-            dependencies: ["CodeIslandCore"],
+            dependencies: ["AgentNotifierCore"],
             path: "Sources/CodeIslandBridge"
         ),
         .testTarget(
-            name: "CodeIslandCoreTests",
-            dependencies: ["CodeIslandCore"],
+            name: "AgentNotifierCoreTests",
+            dependencies: ["AgentNotifierCore"],
             path: "Tests/CodeIslandCoreTests"
         ),
         .testTarget(
-            name: "CodeIslandTests",
+            name: "AgentNotifierTests",
             dependencies: [
-                "CodeIsland",
+                "AgentNotifier",
                 .product(name: "Yams", package: "Yams"),
             ],
             path: "Tests/CodeIslandTests"

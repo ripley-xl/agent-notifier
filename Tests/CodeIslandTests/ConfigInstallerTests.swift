@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 import Yams
 
 final class ConfigInstallerTests: XCTestCase {
@@ -93,7 +93,7 @@ final class ConfigInstallerTests: XCTestCase {
         let hooks = try XCTUnwrap(root["hooks"] as? [String: Any])
         let entries = try XCTUnwrap(hooks["afterAgentResponse"] as? [[String: Any]])
         let command = try XCTUnwrap(entries.first?["command"] as? String)
-        XCTAssertTrue(command.contains("codeisland-bridge --source cursor"))
+        XCTAssertTrue(command.contains("agent-notifier-bridge --source cursor"))
         XCTAssertTrue(command.contains("--event afterAgentResponse"))
     }
 
@@ -120,7 +120,7 @@ final class ConfigInstallerTests: XCTestCase {
         let hooks = try XCTUnwrap(root["hooks"] as? [String: Any])
         let entries = try XCTUnwrap(hooks["stop"] as? [[String: Any]])
         let command = try XCTUnwrap(entries.first?["command"] as? String)
-        XCTAssertTrue(command.contains("codeisland-bridge --source traecli"))
+        XCTAssertTrue(command.contains("agent-notifier-bridge --source traecli"))
         XCTAssertTrue(command.contains("--event stop"))
     }
 
@@ -219,7 +219,7 @@ final class ConfigInstallerTests: XCTestCase {
         XCTAssertTrue(installed.contains("[[hooks]]"))
         XCTAssertTrue(installed.contains("event = \"PreToolUse\""))
         XCTAssertTrue(installed.contains("event = \"Stop\""))
-        XCTAssertTrue(installed.contains("codeisland-bridge --source kimi"))
+        XCTAssertTrue(installed.contains("agent-notifier-bridge --source kimi"))
         XCTAssertFalse(installed.contains("\nhooks = "), "Scalar hooks key should be commented out to avoid TOML duplicate key error")
         XCTAssertTrue(installed.contains("# hooks ="), "Legacy scalar hooks should be preserved as comments")
 
@@ -229,7 +229,8 @@ final class ConfigInstallerTests: XCTestCase {
         let uninstalled = try XCTUnwrap(String(data: uninstalledData, encoding: .utf8))
 
         XCTAssertTrue(uninstalled.contains("hooks = [\"UserPromptSubmit\"]"), "Legacy scalar hooks should be restored after uninstall")
-        XCTAssertFalse(uninstalled.contains("codeisland-bridge"), "CodeIsland hooks should be removed after uninstall")
+        XCTAssertFalse(uninstalled.contains("codeisland-bridge"), "Legacy hooks should be removed after uninstall")
+        XCTAssertFalse(uninstalled.contains("agent-notifier-bridge"), "Agent Notifier hooks should be removed after uninstall")
     }
 
     func testMergeCocoHooksAppendsHooksSectionWhenMissing() {
@@ -240,7 +241,7 @@ final class ConfigInstallerTests: XCTestCase {
         let hooks = try! yamlHooks(merged)
         XCTAssertEqual(hooks.count, 1)
         let cmd = hooks.first?["command"] as? String
-        XCTAssertTrue(cmd?.contains("codeisland-bridge --source traecli") ?? false)
+        XCTAssertTrue(cmd?.contains("agent-notifier-bridge --source traecli") ?? false)
 
         // Managed block should be a SINGLE hook with multiple matchers. TraeCli may de-dup by
         // (type + command), so emitting one hook per event can drop most events.
@@ -285,7 +286,7 @@ hooks:
         XCTAssertTrue(commands.contains("echo user-hook"))
 
         // New managed block should still contain a traecli bridge command.
-        XCTAssertEqual(commands.filter { $0.contains("codeisland-bridge") && $0.contains("--source traecli") }.count, 1)
+        XCTAssertEqual(commands.filter { $0.contains("agent-notifier-bridge") && $0.contains("--source traecli") }.count, 1)
         XCTAssertEqual(hooks.count, 2)
     }
 
@@ -316,7 +317,7 @@ hooks:
 
         let hooks = try! yamlHooks(merged)
         let commands = hooks.compactMap { $0["command"] as? String }
-        XCTAssertEqual(commands.filter { $0.contains("codeisland-bridge") }.count, 1)
+        XCTAssertEqual(commands.filter { $0.contains("agent-notifier-bridge") }.count, 1)
         XCTAssertEqual(commands.filter { $0.contains("--source traecli") }.count, 1)
     }
 
@@ -348,7 +349,7 @@ hooks:
         let hooks = try! yamlHooks(merged)
         let commands = hooks.compactMap { $0["command"] as? String }
         XCTAssertTrue(commands.contains("echo user-hook"))
-        XCTAssertEqual(commands.filter { $0.contains("codeisland-bridge") && $0.contains("--source traecli") }.count, 1)
+        XCTAssertEqual(commands.filter { $0.contains("agent-notifier-bridge") && $0.contains("--source traecli") }.count, 1)
         XCTAssertEqual(hooks.count, 2)
     }
 
@@ -444,6 +445,7 @@ hooks:
         let cleaned = ConfigInstaller.removeManagedTraecliHooks(from: original)
 
         XCTAssertFalse(cleaned.contains("codeisland-bridge --source traecli"))
+        XCTAssertFalse(cleaned.contains("agent-notifier-bridge --source traecli"))
         XCTAssertFalse(cleaned.contains("CODEISLAND_MANAGED_TRAECLI_HOOK"))
         XCTAssertFalse(cleaned.contains("trailing comment"))
     }
@@ -501,7 +503,7 @@ hooks:
         for event in ["pre_tool_call", "post_tool_call", "on_session_start", "on_session_end", "subagent_stop"] {
             let entries = try XCTUnwrap(hooks[event], "missing event \(event)")
             let cmd = entries.first?["command"] as? String
-            XCTAssertTrue(cmd?.contains("codeisland-bridge --source hermes") ?? false,
+            XCTAssertTrue(cmd?.contains("agent-notifier-bridge --source hermes") ?? false,
                           "event \(event) command was \(String(describing: cmd))")
             // Timeout is a plain int (seconds), <= Hermes max of 300.
             let timeout = entries.first?["timeout"] as? Int
@@ -543,7 +545,7 @@ hooks:
         // User hook preserved.
         XCTAssertTrue(commands.contains("echo user-hook"))
         // Exactly one of our managed entries (the stale one was replaced, not duplicated).
-        XCTAssertEqual(commands.filter { $0.contains("codeisland-bridge") && $0.contains("--source hermes") }.count, 1)
+        XCTAssertEqual(commands.filter { $0.contains("agent-notifier-bridge") && $0.contains("--source hermes") }.count, 1)
         // Sibling user key preserved.
         XCTAssertEqual(try yamlRootDict(merged)["hooks_auto_accept"] as? Bool, false)
     }
@@ -565,6 +567,7 @@ hooks:
         let cleaned = ConfigInstaller.removeManagedHermesHooks(from: original)
 
         XCTAssertFalse(cleaned.contains("codeisland-bridge --source hermes"))
+        XCTAssertFalse(cleaned.contains("agent-notifier-bridge --source hermes"))
         XCTAssertTrue(cleaned.contains("echo user-hook"))
         // on_session_start had only our entry — that event key is dropped entirely.
         let hooks = try? hermesHooksMap(cleaned)
@@ -617,7 +620,7 @@ hooks:
         let script = RemoteInstaller.configureRemoteHooksScript(host: host)
 
         XCTAssertTrue(script.contains("def install_opencode():"))
-        XCTAssertTrue(script.contains("codeisland-opencode-remote.js"))
+        XCTAssertTrue(script.contains("agent-notifier-opencode-remote.js"))
         XCTAssertTrue(script.contains(#""OpenCode ok""#))
         XCTAssertTrue(script.contains("install_opencode()"))
         XCTAssertTrue(script.contains(#""file://" + str(plugin_path)"#))
@@ -647,30 +650,58 @@ hooks:
 
         let plugin = RemoteInstaller.remoteOpencodePluginForInstall(source: source, host: host)
 
-        XCTAssertTrue(plugin.contains(#"const SOCKET_PATH = "/tmp/codeisland.sock";"#))
+        XCTAssertTrue(plugin.contains(#"const SOCKET_PATH = "/tmp/agent-notifier-host-quoted/events.sock";"#))
         XCTAssertTrue(plugin.contains(#"const REMOTE_HOST_ID = "host-\"quoted\"";"#))
         XCTAssertTrue(plugin.contains(#"const REMOTE_HOST_NAME = "devbox\nwest";"#))
     }
 
     func testRemoteInstallerConfigureScriptInjectsPerUserSocketPath() {
-        // #193: on a shared remote host the hook command must point at a uid-scoped
-        // socket path so different OS users don't collide on /tmp/codeisland.sock.
+        // On a shared remote host the hook command must point at the runtime
+        // socket path prepared for this host/user, not a shared /tmp socket.
         let host = RemoteHost(id: "host-1", name: "devbox", host: "example.com")
 
-        let script = RemoteInstaller.configureRemoteHooksScript(host: host, remoteSocketPath: "/tmp/codeisland-1000.sock")
+        let script = RemoteInstaller.configureRemoteHooksScript(
+            host: host,
+            remoteSocketPath: "/tmp/agent-notifier-1000-host-1/events.sock",
+            remoteSecret: "secret with spaces"
+        )
 
-        XCTAssertTrue(script.contains(#"socket_path = "/tmp/codeisland-1000.sock""#))
-        XCTAssertTrue(script.contains("CODEISLAND_SOCKET_PATH={socket_path}"))
+        XCTAssertTrue(script.contains(#"socket_path = "/tmp/agent-notifier-1000-host-1/events.sock""#))
+        XCTAssertTrue(script.contains(#"tcp_endpoint = """#))
+        XCTAssertTrue(script.contains(#"remote_secret = "secret with spaces""#))
+        XCTAssertTrue(script.contains(#"auth_path = auth_dir / "auth.json""#))
+        XCTAssertTrue(script.contains(#"os.chmod(auth_path, 0o600)"#))
+        XCTAssertTrue(script.contains(#"env["CODEISLAND_SOCKET_PATH"] = socket_path"#))
+        XCTAssertFalse(script.contains("CODEISLAND_REMOTE_SECRET"))
+        XCTAssertTrue(script.contains("shlex.quote(str(value))"))
         XCTAssertFalse(script.contains("CODEISLAND_SOCKET_PATH=/tmp/codeisland.sock"))
     }
 
-    func testRemoteInstallerConfigureScriptFallsBackToLegacySocketPath() {
-        // When no per-user path is supplied (probe failed) the legacy shared path is used.
+    func testRemoteInstallerConfigureScriptInjectsTCPEndpoint() {
+        let host = RemoteHost(id: "host-1", name: "devbox", host: "example.com")
+
+        let script = RemoteInstaller.configureRemoteHooksScript(
+            host: host,
+            remoteEndpoint: .tcpLoopback(host: "127.0.0.1", port: 51234),
+            remoteSecret: "secret"
+        )
+
+        XCTAssertTrue(script.contains(#"socket_path = """#))
+        XCTAssertTrue(script.contains(#"tcp_endpoint = "127.0.0.1:51234""#))
+        XCTAssertTrue(script.contains(#"env["CODEISLAND_TCP_ENDPOINT"] = tcp_endpoint"#))
+        XCTAssertTrue(script.contains(#"if socket_path:"#))
+        XCTAssertTrue(script.contains(#"if tcp_endpoint:"#))
+    }
+
+    func testRemoteInstallerConfigureScriptFallsBackToHostScopedSocketPath() {
+        // A generated script without a prepared path still uses a host-scoped
+        // fallback, never the old shared /tmp/codeisland.sock path.
         let host = RemoteHost(id: "host-1", name: "devbox", host: "example.com")
 
         let script = RemoteInstaller.configureRemoteHooksScript(host: host)
 
-        XCTAssertTrue(script.contains(#"socket_path = "/tmp/codeisland.sock""#))
+        XCTAssertTrue(script.contains(#"socket_path = "/tmp/agent-notifier-host-1/events.sock""#))
+        XCTAssertFalse(script.contains(#"/tmp/codeisland.sock"#))
     }
 
     func testRemoteOpencodePluginInjectsPerUserSocketPath() {
@@ -678,9 +709,29 @@ hooks:
         let host = RemoteHost(id: "host-1", name: "devbox", host: "example.com")
         let source = #"const SOCKET_PATH = process.env.CODEISLAND_SOCKET_PATH || "/tmp/codeisland.sock";"#
 
-        let plugin = RemoteInstaller.remoteOpencodePluginForInstall(source: source, host: host, remoteSocketPath: "/tmp/codeisland-1000.sock")
+        let plugin = RemoteInstaller.remoteOpencodePluginForInstall(source: source, host: host, remoteSocketPath: "/tmp/agent-notifier-1000-host-1/events.sock")
 
-        XCTAssertTrue(plugin.contains(#"const SOCKET_PATH = "/tmp/codeisland-1000.sock";"#))
+        XCTAssertTrue(plugin.contains(#"const SOCKET_PATH = "/tmp/agent-notifier-1000-host-1/events.sock";"#))
+    }
+
+    func testRemoteOpencodePluginInjectsTCPEndpoint() {
+        let host = RemoteHost(id: "host-1", name: "devbox", host: "example.com")
+        let source = """
+        const SOCKET_PATH = process.env.CODEISLAND_SOCKET_PATH || defaultSocketPath();
+        const TCP_ENDPOINT = process.env.CODEISLAND_TCP_ENDPOINT || "";
+        const REMOTE_HOST_ID = process.env.CODEISLAND_REMOTE_HOST_ID || "";
+        const REMOTE_HOST_NAME = process.env.CODEISLAND_REMOTE_HOST_NAME || "";
+        """
+
+        let plugin = RemoteInstaller.remoteOpencodePluginForInstall(
+            source: source,
+            host: host,
+            remoteEndpoint: .tcpLoopback(host: "127.0.0.1", port: 51234)
+        )
+
+        XCTAssertTrue(plugin.contains(#"const SOCKET_PATH = "";"#))
+        XCTAssertTrue(plugin.contains(#"const TCP_ENDPOINT = "127.0.0.1:51234";"#))
+        XCTAssertTrue(plugin.contains(#"const REMOTE_HOST_ID = "host-1";"#))
     }
 
     func testRemoteInstallerConfigureScriptInstallsCustomClaudeCLI() throws {
@@ -780,6 +831,39 @@ hooks:
         XCTAssertTrue(script.contains("normalized = contents.replace(\"\\r\\n\", \"\\n\")"))
         XCTAssertTrue(script.contains("if not merged.endswith(\"\\n\"):"))
         try assertPythonCompiles(script)
+    }
+
+    func testRemoteInstallerConfigureCommandDoesNotDependOnPlatformBase64Flag() throws {
+        let script = #"print("agent-notifier-configure-loader-ok")"#
+        let encoded = Data(script.utf8).base64EncodedString()
+
+        let command = RemoteInstaller.remotePythonScriptCommand(encodedScript: encoded)
+
+        XCTAssertTrue(command.contains(#""${SHELL:-/bin/bash}" -lc"#))
+        XCTAssertTrue(command.contains("python3 -c"))
+        XCTAssertTrue(command.contains("base64.b64decode"))
+        XCTAssertFalse(command.contains("base64 -d"))
+        XCTAssertFalse(command.contains("base64 -D"))
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", command]
+        var environment = ProcessInfo.processInfo.environment
+        environment["SHELL"] = "/bin/zsh"
+        process.environment = environment
+
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+
+        try process.run()
+        process.waitUntilExit()
+
+        let output = String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let errorOutput = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertEqual(process.terminationStatus, 0, errorOutput)
+        XCTAssertEqual(output.trimmingCharacters(in: .whitespacesAndNewlines), "agent-notifier-configure-loader-ok")
     }
 
     private func assertPythonCompiles(_ script: String, file: StaticString = #filePath, line: UInt = #line) throws {

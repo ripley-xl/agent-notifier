@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 
 /// Locks in the wire-level pieces of Kiro CLI support (#127) — the parts that
 /// don't need a live Kiro install to verify, but where a typo would silently

@@ -1,12 +1,12 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 import Yams
 
 // MARK: - Hook Identifiers
 
 private enum HookId {
-    static let current = "codeisland"
-    static let legacyNames = ["vibenotch", "vibe-island", "vibeisland"]
+    static let current = "agent-notifier"
+    static let legacyNames = ["codeisland", "code-island", "vibenotch", "vibe-island", "vibeisland"]
     static func isOurs(_ s: String) -> Bool {
         let lower = s.lowercased()
         return lower.contains(current) || legacyNames.contains(where: lower.contains)
@@ -130,13 +130,17 @@ struct CustomCLIConfig: Codable, Identifiable, Equatable {
 }
 
 struct ConfigInstaller {
+    private static let agentNotifierDir = NSHomeDirectory() + "/.agent-notifier"
     private static let codeislandDir = NSHomeDirectory() + "/.codeisland"
-    private static let bridgePath = codeislandDir + "/codeisland-bridge"
-    private static let hookScriptPath = codeislandDir + "/codeisland-hook.sh"
-    private static let hookCommand = "~/.codeisland/codeisland-hook.sh"
+    private static let bridgePath = agentNotifierDir + "/agent-notifier-bridge"
+    private static let legacyCodeIslandBridgePath = codeislandDir + "/codeisland-bridge"
+    private static let hookScriptPath = agentNotifierDir + "/agent-notifier-hook.sh"
+    private static let legacyCodeIslandHookScriptPath = codeislandDir + "/codeisland-hook.sh"
+    private static let hookCommand = "~/.agent-notifier/agent-notifier-hook.sh"
     private static let customCLIConfigsKey = SessionSnapshot.customCLIConfigsKey
     /// Absolute path for external CLI hooks — avoids tilde expansion issues in IDE environments
-    private static let bridgeCommand = codeislandDir + "/codeisland-bridge"
+    private static let bridgeCommand = agentNotifierDir + "/agent-notifier-bridge"
+    private static let legacyBridgeCommand = codeislandDir + "/codeisland-bridge"
     private static let traecliConfigPath = NSHomeDirectory() + "/.trae/traecli.yaml"
     private static let hermesConfigPath = NSHomeDirectory() + "/.hermes/config.yaml"
     private static let piAgentDir = NSHomeDirectory() + "/.pi/agent"
@@ -636,13 +640,16 @@ struct ConfigInstaller {
     }
 
     /// Hook script version — bump this when the script template changes
-    private static let hookScriptVersion = 5
+    private static let hookScriptVersion = 6
 
     /// Hook script for Claude Code (dispatcher: bridge binary → nc fallback)
     private static let hookScript = """
         #!/bin/bash
-        # CodeIsland hook v\(hookScriptVersion) — native bridge with shell fallback
-        BRIDGE="$HOME/.codeisland/codeisland-bridge"
+        # Agent Notifier hook v\(hookScriptVersion) — native bridge with shell fallback
+        BRIDGE="$HOME/.agent-notifier/agent-notifier-bridge"
+        if [ ! -x "$BRIDGE" ] && [ -x "$HOME/.codeisland/codeisland-bridge" ]; then
+          BRIDGE="$HOME/.codeisland/codeisland-bridge"
+        fi
         if [ -x "$BRIDGE" ]; then
           exec "$BRIDGE" "$@"
         fi
@@ -658,6 +665,20 @@ struct ConfigInstaller {
         else
           echo "$PATCHED" | nc -U -w 2 "$SOCK" 2>/dev/null || true
         fi
+        """
+
+    private static let legacyCodeIslandHookScript = """
+        #!/bin/bash
+        # Agent Notifier compatibility wrapper for old CodeIsland hook paths.
+        NEW_HOOK="$HOME/.agent-notifier/agent-notifier-hook.sh"
+        if [ -x "$NEW_HOOK" ]; then
+          exec "$NEW_HOOK" "$@"
+        fi
+        NEW_BRIDGE="$HOME/.agent-notifier/agent-notifier-bridge"
+        if [ -x "$NEW_BRIDGE" ]; then
+          exec "$NEW_BRIDGE" "$@"
+        fi
+        exit 0
         """
 
     // MARK: - OpenCode plugin paths
@@ -676,7 +697,8 @@ struct ConfigInstaller {
     static func install() -> Bool {
         let fm = FileManager.default
 
-        // Ensure ~/.codeisland directory
+        // Ensure primary and compatibility directories exist.
+        try? fm.createDirectory(atPath: agentNotifierDir, withIntermediateDirectories: true)
         try? fm.createDirectory(atPath: codeislandDir, withIntermediateDirectories: true)
 
         // Clean up legacy paths at ~/.claude/hooks/ (#32)
@@ -732,6 +754,8 @@ struct ConfigInstaller {
         let fm = FileManager.default
         try? fm.removeItem(atPath: hookScriptPath)
         try? fm.removeItem(atPath: bridgePath)
+        try? fm.removeItem(atPath: legacyCodeIslandHookScriptPath)
+        try? fm.removeItem(atPath: legacyCodeIslandBridgePath)
         // Also clean up legacy paths (#32)
         try? fm.removeItem(atPath: legacyBridgePath)
         try? fm.removeItem(atPath: legacyHookScriptPath)
@@ -1532,10 +1556,14 @@ struct ConfigInstaller {
         let base = bridgeCommand.contains(" ") ? "\"\(bridgeCommand)\"" : bridgeCommand
         let abs = "\(bridgeCommand) --source \(source)"
         let absQuoted = "\"\(bridgeCommand)\" --source \(source)"
-        let tilde = "~/.codeisland/codeisland-bridge --source \(source)"
-        let tildeQuoted = "\"~/.codeisland/codeisland-bridge\" --source \(source)"
+        let legacyAbs = "\(legacyBridgeCommand) --source \(source)"
+        let legacyAbsQuoted = "\"\(legacyBridgeCommand)\" --source \(source)"
+        let tilde = "~/.agent-notifier/agent-notifier-bridge --source \(source)"
+        let tildeQuoted = "\"~/.agent-notifier/agent-notifier-bridge\" --source \(source)"
+        let legacyTilde = "~/.codeisland/codeisland-bridge --source \(source)"
+        let legacyTildeQuoted = "\"~/.codeisland/codeisland-bridge\" --source \(source)"
         let actualRendered = "\(base) --source \(source)"
-        return [actualRendered, abs, absQuoted, tilde, tildeQuoted]
+        return [actualRendered, abs, absQuoted, legacyAbs, legacyAbsQuoted, tilde, tildeQuoted, legacyTilde, legacyTildeQuoted]
     }
 
     private static func isOurTraecliInjectedCommand(_ command: String, source: String) -> Bool {
@@ -2102,7 +2130,7 @@ struct ConfigInstaller {
                     j += 1
                 }
                 let blockText = blockLines.joined(separator: "\n")
-                if !blockText.contains("codeisland-bridge") {
+                if !HookId.isOurs(blockText) {
                     result.append(contentsOf: blockLines)
                 }
                 i = j
@@ -2151,7 +2179,7 @@ struct ConfigInstaller {
                         .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                     currentEvent = val
                 }
-                if currentEvent == event && trimmed.contains("codeisland-bridge") {
+                if currentEvent == event && HookId.isOurs(trimmed) {
                     return true
                 }
             }
@@ -2215,15 +2243,15 @@ struct ConfigInstaller {
 
     // MARK: - Cline file-based hooks
 
-    private static let clineHookMarker = "codeisland-bridge --source cline"
+    private static let clineHookMarker = "agent-notifier-bridge --source cline"
 
     // Cline requires valid JSON on stdout from every hook invocation.
     // Run the bridge in the background (forwarding stdin) so it can report
-    // status to CodeIsland, then immediately return {"cancel":false} to Cline.
+    // status to Agent Notifier, then immediately return {"cancel":false} to Cline.
     private static let clineHookScript = """
         #!/bin/bash
         INPUT=$(cat)
-        printf '%s' "$INPUT" | ~/.codeisland/codeisland-bridge --source cline "$@" >/dev/null 2>&1 &
+        printf '%s' "$INPUT" | ~/.agent-notifier/agent-notifier-bridge --source cline "$@" >/dev/null 2>&1 &
         printf '{"cancel":false}'
         """
 
@@ -2252,7 +2280,7 @@ struct ConfigInstaller {
                   let data = fm.contents(atPath: filePath),
                   let content = String(data: data, encoding: .utf8)
             else { return false }
-            return content.contains(clineHookMarker)
+            return content.contains(clineHookMarker) || (HookId.isOurs(content) && content.contains("--source cline"))
         }
     }
 
@@ -2263,7 +2291,7 @@ struct ConfigInstaller {
             guard fm.fileExists(atPath: filePath),
                   let data = fm.contents(atPath: filePath),
                   let content = String(data: data, encoding: .utf8),
-                  content.contains(clineHookMarker)
+                  content.contains(clineHookMarker) || (HookId.isOurs(content) && content.contains("--source cline"))
             else { continue }
             try? fm.removeItem(atPath: filePath)
         }
@@ -2356,12 +2384,15 @@ struct ConfigInstaller {
     // MARK: - Bridge & Hook Script
 
     private static func installHookScript(fm: FileManager) {
+        try? fm.createDirectory(atPath: agentNotifierDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: codeislandDir, withIntermediateDirectories: true)
+
         let needsUpdate: Bool
         if fm.fileExists(atPath: hookScriptPath) {
             if let existing = fm.contents(atPath: hookScriptPath),
                let str = String(data: existing, encoding: .utf8) {
                 // Update if script doesn't contain bridge dispatcher OR version is outdated
-                let hasCurrentVersion = str.contains("# CodeIsland hook v\(hookScriptVersion)")
+                let hasCurrentVersion = str.contains("# Agent Notifier hook v\(hookScriptVersion)")
                 needsUpdate = !hasCurrentVersion
             } else {
                 needsUpdate = true
@@ -2373,15 +2404,26 @@ struct ConfigInstaller {
             fm.createFile(atPath: hookScriptPath, contents: Data(hookScript.utf8))
             chmod(hookScriptPath, 0o755)
         }
+
+        try? fm.removeItem(atPath: legacyCodeIslandHookScriptPath)
+        fm.createFile(atPath: legacyCodeIslandHookScriptPath, contents: Data(legacyCodeIslandHookScript.utf8))
+        chmod(legacyCodeIslandHookScriptPath, 0o755)
     }
 
     private static func installBridgeBinary(fm: FileManager) {
+        try? fm.createDirectory(atPath: agentNotifierDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: codeislandDir, withIntermediateDirectories: true)
+
         guard let execPath = Bundle.main.executablePath else { return }
         let execDir = (execPath as NSString).deletingLastPathComponent
         let contentsDir = (execDir as NSString).deletingLastPathComponent
-        var srcPath = contentsDir + "/Helpers/codeisland-bridge"
-        if !fm.fileExists(atPath: srcPath) { srcPath = execDir + "/codeisland-bridge" }
-        guard fm.fileExists(atPath: srcPath) else { return }
+        let candidates = [
+            contentsDir + "/Helpers/agent-notifier-bridge",
+            contentsDir + "/Helpers/codeisland-bridge",
+            execDir + "/agent-notifier-bridge",
+            execDir + "/codeisland-bridge",
+        ]
+        guard let srcPath = candidates.first(where: { fm.fileExists(atPath: $0) }) else { return }
 
         // Atomic replace: copy to temp file first, then rename (overwrites atomically)
         let tmpPath = bridgePath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
@@ -2399,6 +2441,18 @@ struct ConfigInstaller {
         }
         // Ensure final binary is free of quarantine (covers both paths above)
         stripQuarantine(bridgePath)
+        installLegacyBridgeWrapper(fm: fm)
+    }
+
+    private static func installLegacyBridgeWrapper(fm: FileManager) {
+        let script = """
+            #!/bin/bash
+            # Agent Notifier compatibility wrapper for old CodeIsland bridge paths.
+            exec "$HOME/.agent-notifier/agent-notifier-bridge" "$@"
+            """
+        try? fm.removeItem(atPath: legacyCodeIslandBridgePath)
+        fm.createFile(atPath: legacyCodeIslandBridgePath, contents: Data(script.utf8))
+        chmod(legacyCodeIslandBridgePath, 0o755)
     }
 
     /// Remove com.apple.quarantine xattr so Gatekeeper won't block the binary.

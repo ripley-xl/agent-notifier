@@ -1,7 +1,8 @@
 import AppKit
+import Network
 import SwiftUI
 import os.log
-import CodeIslandCore
+import AgentNotifierCore
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -9,25 +10,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     var panelController: PanelWindowController?
     private var hookServer: HookServer?
+    private var smokeControlServer: SmokeControlServer?
     private var hookRecoveryTimer: Timer?
     private var lastHookCheck: Date = .distantPast
     private let hotKeyManager = GlobalHotKeyManager()
     private var localShortcutMonitor: Any?
+    private var remoteNetworkMonitor: NWPathMonitor?
+    private var remoteNetworkWasSatisfied: Bool?
     let appState = AppState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        ProcessInfo.processInfo.disableAutomaticTermination("CodeIsland must stay running")
+        let skipStartupSideEffects = Self.environmentFlag("AGENT_NOTIFIER_SKIP_STARTUP_SIDE_EFFECTS")
+            || Self.environmentFlag("CODEISLAND_SKIP_STARTUP_SIDE_EFFECTS")
+        ProcessInfo.processInfo.disableAutomaticTermination("Agent Notifier must stay running")
         ProcessInfo.processInfo.disableSuddenTermination()
         // Pre-set app icon so Dock/menu bar use the packaged bundle icon.
         NSApp.applicationIconImage = SettingsWindowController.bundleAppIcon()
         SettingsWindowController.shared.appState = appState
         StatusItemController.shared.startObserving()
+        if !skipStartupSideEffects {
+            InteractiveNotificationCoordinator.shared.configure(appState: appState)
+        }
         // Start HookServer BEFORE installing hooks into CLI configs.
         // If we write settings.json first, Claude Code picks up the new hooks
         // immediately but the socket isn't listening yet — PermissionRequest
         // hooks get no response and Claude Code denies them.
         hookServer = HookServer(appState: appState)
         hookServer?.start()
+        if let smokeControlSocketPath = Self.smokeControlSocketPath() {
+            smokeControlServer = SmokeControlServer(appState: appState, socketPath: smokeControlSocketPath)
+            smokeControlServer?.start()
+        }
         RemoteManager.shared.onDisconnect = { [weak appState] hostId in
             appState?.removeRemoteSessions(hostId: hostId)
         }
@@ -35,11 +48,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Hook installation does subprocess version detection plus disk I/O —
         // keep it off the main thread so app launch isn't blocked even when a
         // CLI binary hangs. See #139.
-        Task.detached(priority: .userInitiated) {
-            if ConfigInstaller.install() {
-                Self.log.info("Hooks installed")
-            } else {
-                Self.log.warning("Failed to install hooks")
+        if !skipStartupSideEffects {
+            Task.detached(priority: .userInitiated) {
+                if ConfigInstaller.install() {
+                    Self.log.info("Hooks installed")
+                } else {
+                    Self.log.warning("Failed to install hooks")
+                }
             }
         }
 
@@ -52,7 +67,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         appState.startSessionDiscovery()
         appState.startCodexAppServerWatcher()
-        RemoteManager.shared.startup()
+        if !skipStartupSideEffects {
+            RemoteManager.shared.startup()
+        }
+        if !skipStartupSideEffects {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    RemoteManager.shared.handleSystemWake()
+                }
+            }
+            startRemoteNetworkMonitor()
+        }
 
         // Buddy bridge (opt-in): mirrors the Dynamic Island onto the companion
         // device and routes its button press back to TerminalActivator.
@@ -97,18 +127,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             heartbeatSeconds: appleCompanionHeartbeat > 0 ? appleCompanionHeartbeat : SettingsDefaults.appleCompanionHeartbeatSeconds
         )
 
-        // Hooks auto-recovery: periodic + app activation trigger
-        hookRecoveryTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkAndRepairHooks()
+        if !skipStartupSideEffects {
+            // Hooks auto-recovery: periodic + app activation trigger
+            hookRecoveryTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.checkAndRepairHooks()
+                }
             }
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkAndRepairHooks()
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.checkAndRepairHooks()
+                }
             }
         }
 
@@ -132,10 +164,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Sparkle runs scheduled checks itself on the cadence declared in
         // Info.plist (SUScheduledCheckInterval). Start the updater once — it
         // no-ops for Homebrew-installed builds (brew owns those upgrades).
-        UpdateChecker.shared.start()
+        if !skipStartupSideEffects {
+            UpdateChecker.shared.start()
+        }
 
-        SoundManager.shared.playBoot()
-        setupGlobalShortcut()
+        if !skipStartupSideEffects {
+            SoundManager.shared.playBoot()
+            setupGlobalShortcut()
+        }
 
         // Boot animation: brief expand to confirm app is running
         Task { @MainActor in
@@ -155,12 +191,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hookRecoveryTimer?.invalidate()
+        stopRemoteNetworkMonitor()
         teardownGlobalShortcut()
         appState.saveSessions()
         RemoteManager.shared.shutdown()
+        smokeControlServer?.stop()
         hookServer?.stop()
         appState.stopCodexAppServerWatcher()
         appState.stopSessionDiscovery()
+    }
+
+    private func startRemoteNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        remoteNetworkMonitor = monitor
+        let queue = DispatchQueue(label: "com.agentnotifier.remote-network-monitor")
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasSatisfied = self.remoteNetworkWasSatisfied
+                self.remoteNetworkWasSatisfied = isSatisfied
+                guard isSatisfied, wasSatisfied == false else { return }
+                RemoteManager.shared.handleNetworkBecameReachable()
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    private func stopRemoteNetworkMonitor() {
+        remoteNetworkMonitor?.cancel()
+        remoteNetworkMonitor = nil
+        remoteNetworkWasSatisfied = nil
     }
 
     // MARK: - Global Shortcuts
@@ -251,6 +312,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.log.info("Auto-repaired hooks for: \(repaired.joined(separator: ", "))")
             }
         }
+    }
+
+    private static func environmentFlag(_ name: String) -> Bool {
+        guard let raw = ProcessInfo.processInfo.environment[name] else { return false }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !normalized.isEmpty && normalized != "0" && normalized != "false" && normalized != "no"
+    }
+
+    private static func smokeControlSocketPath() -> String? {
+        let raw = ProcessInfo.processInfo.environment["AGENT_NOTIFIER_SMOKE_CONTROL_SOCKET"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? nil : raw
     }
 
 }

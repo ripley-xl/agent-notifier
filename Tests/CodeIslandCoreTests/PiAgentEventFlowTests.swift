@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 final class PiAgentEventFlowTests: XCTestCase {
     private func hookEvent(_ payload: [String: Any], file: StaticString = #filePath, line: UInt = #line) throws -> HookEvent {

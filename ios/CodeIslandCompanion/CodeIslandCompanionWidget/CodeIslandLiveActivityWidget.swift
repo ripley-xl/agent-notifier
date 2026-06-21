@@ -248,7 +248,7 @@ private struct ExpandedMessageView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                         .background(statusColor(state.status).opacity(0.18), in: Capsule())
-                    Text(CompanionDisplayText.workspace(state.workspaceName) ?? "CodeIsland")
+                    Text(CompanionDisplayText.workspace(state.workspaceName) ?? "Agent Notifier")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -386,7 +386,7 @@ private struct AgentBadge: View {
                 Text(CompanionDisplayText.subtitle(
                     workspaceName: state.workspaceName,
                     toolName: state.toolName,
-                    fallback: "CodeIsland"
+                    fallback: "Agent Notifier"
                 ))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.62))

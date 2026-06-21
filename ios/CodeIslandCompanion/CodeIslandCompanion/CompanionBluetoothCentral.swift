@@ -81,7 +81,7 @@ final class CompanionBluetoothCentral: NSObject, ObservableObject {
 
         peripheral = discoveredPeripheral
         discoveredPeripheral.delegate = self
-        connectedPeripheralName = advertisedName ?? discoveredPeripheral.name ?? "CodeIsland Mac"
+        connectedPeripheralName = advertisedName ?? discoveredPeripheral.name ?? "Agent Notifier Mac"
         centralManager.connect(
             discoveredPeripheral,
             options: [
@@ -157,7 +157,7 @@ extension CompanionBluetoothCentral: CBCentralManagerDelegate {
             if let restoredPeripheral = restored.first {
                 self.peripheral = restoredPeripheral
                 restoredPeripheral.delegate = self
-                self.connectedPeripheralName = restoredPeripheral.name ?? "CodeIsland Mac"
+                self.connectedPeripheralName = restoredPeripheral.name ?? "Agent Notifier Mac"
                 restoredPeripheral.discoverServices([Self.serviceUUID])
             }
 
@@ -186,7 +186,7 @@ extension CompanionBluetoothCentral: CBCentralManagerDelegate {
                 central.stopScan()
             }
             self.scanning = false
-            self.connectedPeripheralName = peripheral.name ?? self.connectedPeripheralName ?? "CodeIsland Mac"
+            self.connectedPeripheralName = peripheral.name ?? self.connectedPeripheralName ?? "Agent Notifier Mac"
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
@@ -222,7 +222,7 @@ extension CompanionBluetoothCentral: CBPeripheralDelegate {
             }
 
             guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
-                self.lastError = "没有找到 CodeIsland 蓝牙服务"
+                self.lastError = "没有找到 Agent Notifier 蓝牙服务"
                 return
             }
 
@@ -242,7 +242,7 @@ extension CompanionBluetoothCentral: CBPeripheralDelegate {
             }
 
             guard let characteristic = service.characteristics?.first(where: { $0.uuid == Self.notifyCharacteristicUUID }) else {
-                self.lastError = "没有找到 CodeIsland 蓝牙通知通道"
+                self.lastError = "没有找到 Agent Notifier 蓝牙通知通道"
                 return
             }
 

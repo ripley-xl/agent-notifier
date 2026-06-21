@@ -63,7 +63,7 @@ final class CompanionConnection: NSObject, ObservableObject {
             .assign(to: &$lastError)
 
         if let mockStatePayload {
-            connectedPeer = MCPeerID(displayName: "CodeIsland Mock Mac")
+            connectedPeer = MCPeerID(displayName: "Agent Notifier Mock Mac")
             receiveState(mockStatePayload)
         }
     }
@@ -112,7 +112,7 @@ final class CompanionConnection: NSObject, ObservableObject {
         browsing = false
         discoveredPeers = []
         connectedAt = Date()
-        connectedPeer = MCPeerID(displayName: "Code Island Demo")
+        connectedPeer = MCPeerID(displayName: "Agent Notifier Demo")
         isDemoMode = true
         receiveState(Self.mockState(named: "question", sequence: nextDemoSequence()))
     }

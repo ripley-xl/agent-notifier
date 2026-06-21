@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 final class HookEventToolUseIdTests: XCTestCase {
 
@@ -76,6 +76,23 @@ final class HookEventToolUseIdTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(event.toolUseId, "flat_wins")
+    }
+
+    func testRemoteSessionIdIsScopedByHostId() throws {
+        let first = try decode([
+            "hook_event_name": "SessionStart",
+            "session_id": "shared-provider-session",
+            "_remote_host_id": "host-a",
+        ])
+        let second = try decode([
+            "hook_event_name": "SessionStart",
+            "session_id": "shared-provider-session",
+            "_remote_host_id": "host-b",
+        ])
+
+        XCTAssertEqual(first.sessionId, "remote:host-a:shared-provider-session")
+        XCTAssertEqual(second.sessionId, "remote:host-b:shared-provider-session")
+        XCTAssertNotEqual(first.sessionId, second.sessionId)
     }
 
     func testBashToolDescriptionIncludesHumanSummaryAndFullCommand() throws {

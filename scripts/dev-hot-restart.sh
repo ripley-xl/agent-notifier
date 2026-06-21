@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Hot-restart dev loop for CodeIsland:
+# Hot-restart dev loop for Agent Notifier:
 # - Watches source changes
 # - Builds once per change batch
 # - Restarts app only after successful build
@@ -15,7 +15,7 @@ set -euo pipefail
 
 DEBOUNCE="0.8"
 WATCH_PATHS="Sources,Tests,Package.swift"
-APP_PATH=".build/debug/CodeIsland"
+APP_PATH=".build/debug/agent-notifier"
 BUILD_CMD="swift build"
 WITH_TESTS=0
 SOCKET_PATH=""
@@ -24,7 +24,7 @@ print_usage() {
   cat <<'EOF'
 Usage: scripts/dev-hot-restart.sh [options]
 
-Watch source changes, build once per change batch, and restart CodeIsland app only when build succeeds.
+Watch source changes, build once per change batch, and restart Agent Notifier only when build succeeds.
 If build fails, current app keeps running.
 
 Examples:
@@ -36,7 +36,7 @@ Examples:
 Options:
   --paths <csv>          Watch paths (default: Sources,Tests,Package.swift)
   --debounce <seconds>   Debounce window (default: 0.8)
-  --app-path <path>      Executable path (default: .build/debug/CodeIsland)
+  --app-path <path>      Executable path (default: .build/debug/agent-notifier)
   --build-cmd <command>  Build command (default: swift build)
   --with-tests           Run swift test after successful build before restart
   --socket-path <path>   Set CODEISLAND_SOCKET_PATH when launching app
@@ -105,10 +105,16 @@ parse_args() {
 
 quit_app() {
   local existing_pids
-  existing_pids="$(pgrep -x "CodeIsland" || true)"
+  existing_pids="$(
+    {
+      pgrep -x "agent-notifier"
+      pgrep -x "AgentNotifier"
+      pgrep -x "CodeIsland"
+    } 2>/dev/null | sort -u || true
+  )"
   [[ -z "$existing_pids" ]] && return 0
 
-  log "Stopping existing CodeIsland process(es): $existing_pids"
+  log "Stopping existing Agent Notifier process(es): $existing_pids"
   local pid
   for pid in $existing_pids; do
     kill -TERM "$pid" >/dev/null 2>&1 || true
@@ -146,7 +152,7 @@ quit_app() {
     sleep 0.1
   done
 
-  fail "Existing CodeIsland process(es) still alive after SIGKILL; aborting restart"
+  fail "Existing Agent Notifier process(es) still alive after SIGKILL; aborting restart"
 }
 
 launch_app() {

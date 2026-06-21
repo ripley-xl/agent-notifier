@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 final class NotchPanelViewTests: XCTestCase {
     func testEffectiveNotchWidthAppliesCollapsedWidthScale() {

@@ -1,7 +1,9 @@
 import Foundation
+import CryptoKit
 import Network
 import os.log
-import CodeIslandCore
+import Security
+import AgentNotifierCore
 
 private let log = Logger(subsystem: "com.codeisland", category: "HookServer")
 
@@ -16,6 +18,7 @@ class HookServer {
     private let appState: AppState
     nonisolated static var socketPath: String { SocketPath.path }
     private var listener: NWListener?
+    private var remoteReplayNonces: [String: TimeInterval] = [:]
 
     init(appState: AppState) {
         self.appState = appState
@@ -83,6 +86,8 @@ class HookServer {
     }
 
     private static let maxPayloadSize = 1_048_576  // 1MB safety limit
+    private static let remoteProtocol = "agent-notifier.remote.v2"
+    private static let remoteSkewSeconds: TimeInterval = 300
 
     /// Recursively receive all data until EOF, then process
     private func receiveAll(connection: NWConnection, accumulated: Data) {
@@ -204,6 +209,266 @@ class HookServer {
             return Data(#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#.utf8)
         }
         return Data("{}".utf8)
+    }
+
+    static func remoteHealthSignature(secret: String, hostID: String, nonce: String, timestamp: String) -> String {
+        let message = "agent-notifier-health:v1:\(hostID):\(nonce):\(timestamp)"
+        let key = SymmetricKey(data: Data(secret.utf8))
+        let code = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: key)
+        return code.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isRemoteHealthProbe(_ data: Data) -> Bool {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (raw["_agent_notifier_health"] as? Bool) == true
+    }
+
+    static func remoteHealthHostID(from data: Data) -> String? {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (raw["_agent_notifier_health"] as? Bool) == true else {
+            return nil
+        }
+        return nonEmptyString(raw["_remote_host_id"])
+    }
+
+    static func remoteHealthProbeResponse(for data: Data, sharedSecret: String?) -> Data? {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (raw["_agent_notifier_health"] as? Bool) == true else {
+            return nil
+        }
+        guard let sharedSecret, !sharedSecret.isEmpty else {
+            return healthResponse(ok: false, error: "missing_secret")
+        }
+        guard let hostID = nonEmptyString(raw["_remote_host_id"]),
+              let nonce = nonEmptyString(raw["_remote_nonce"]),
+              let timestamp = nonEmptyString(raw["_remote_timestamp"]),
+              let signature = nonEmptyString(raw["_remote_signature"]) else {
+            return healthResponse(ok: false, error: "malformed_probe")
+        }
+        guard let timestampValue = TimeInterval(timestamp) else {
+            return healthResponse(ok: false, error: "bad_timestamp")
+        }
+        guard abs(Date().timeIntervalSince1970 - timestampValue) <= 300 else {
+            return healthResponse(ok: false, error: "stale_probe")
+        }
+        let expected = remoteHealthSignature(secret: sharedSecret, hostID: hostID, nonce: nonce, timestamp: timestamp)
+        guard constantTimeEquals(signature, expected) else {
+            return healthResponse(ok: false, error: "bad_signature")
+        }
+        return healthResponse(ok: true, hostID: hostID)
+    }
+
+    private static func healthResponse(ok: Bool, hostID: String? = nil, error: String? = nil) -> Data {
+        var raw: [String: Any] = ["ok": ok, "type": "agent-notifier-health"]
+        if let hostID { raw["host_id"] = hostID }
+        if let error { raw["error"] = error }
+        return (try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])) ?? Data("{}".utf8)
+    }
+
+    struct RemoteEnvelopeContext: Equatable {
+        let hostID: String
+        let keyID: String
+        let requestNonce: String
+        let sharedSecret: String
+    }
+
+    enum RemoteEnvelopeDecodeResult {
+        case local(Data)
+        case remote(Data, RemoteEnvelopeContext)
+        case rejected(String)
+    }
+
+    static func remoteEnvelopeSignature(
+        secret: String,
+        direction: String,
+        hostID: String,
+        keyID: String,
+        timestampMS: String,
+        nonce: String,
+        payloadSHA256: String,
+        requestNonce: String?
+    ) -> String {
+        let message = [
+            remoteProtocol,
+            direction,
+            hostID,
+            keyID,
+            timestampMS,
+            nonce,
+            payloadSHA256,
+            requestNonce ?? "",
+        ].joined(separator: "\n")
+        let key = SymmetricKey(data: Data(secret.utf8))
+        let code = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: key)
+        return code.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func makeRemoteEnvelope(
+        payload: Data,
+        secret: String,
+        hostID: String,
+        keyID: String = "default",
+        direction: String = "request",
+        requestNonce: String? = nil,
+        timestampMS: String? = nil,
+        nonce: String? = nil
+    ) -> Data {
+        let timestamp = timestampMS ?? String(Int64(Date().timeIntervalSince1970 * 1000))
+        let envelopeNonce = nonce ?? randomHex(byteCount: 16)
+        let payloadHash = sha256Hex(payload)
+        let signature = remoteEnvelopeSignature(
+            secret: secret,
+            direction: direction,
+            hostID: hostID,
+            keyID: keyID,
+            timestampMS: timestamp,
+            nonce: envelopeNonce,
+            payloadSHA256: payloadHash,
+            requestNonce: requestNonce
+        )
+        var auth: [String: Any] = [
+            "host_id": hostID,
+            "key_id": keyID,
+            "direction": direction,
+            "ts_ms": timestamp,
+            "nonce": envelopeNonce,
+            "payload_sha256": payloadHash,
+            "hmac_sha256": signature,
+        ]
+        if let requestNonce {
+            auth["request_nonce"] = requestNonce
+        }
+        let envelope: [String: Any] = [
+            "protocol": remoteProtocol,
+            "payload_b64": payload.base64EncodedString(),
+            "auth": auth,
+        ]
+        return (try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])) ?? Data()
+    }
+
+    static func decodeRemoteEnvelope(
+        data: Data,
+        secretForHost: (String) -> String?
+    ) -> RemoteEnvelopeDecodeResult {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .local(data)
+        }
+        guard (raw["protocol"] as? String) == remoteProtocol else {
+            if nonEmptyString(raw["_remote_host_id"]) != nil,
+               (raw["_agent_notifier_health"] as? Bool) != true {
+                return .rejected("unsigned_remote_event")
+            }
+            return .local(data)
+        }
+        guard let payloadB64 = nonEmptyString(raw["payload_b64"]),
+              let payload = Data(base64Encoded: payloadB64),
+              let auth = raw["auth"] as? [String: Any],
+              let hostID = nonEmptyString(auth["host_id"]),
+              let keyID = nonEmptyString(auth["key_id"]),
+              let direction = nonEmptyString(auth["direction"]),
+              let timestamp = nonEmptyString(auth["ts_ms"]) ?? (auth["ts_ms"] as? NSNumber).map({ $0.stringValue }),
+              let nonce = nonEmptyString(auth["nonce"]),
+              let payloadHash = nonEmptyString(auth["payload_sha256"]),
+              let signature = nonEmptyString(auth["hmac_sha256"]) else {
+            return .rejected("malformed_remote_envelope")
+        }
+        guard direction == "request" else {
+            return .rejected("bad_remote_direction")
+        }
+        guard let timestampMS = TimeInterval(timestamp) else {
+            return .rejected("bad_remote_timestamp")
+        }
+        guard abs((Date().timeIntervalSince1970 * 1000) - timestampMS) <= remoteSkewSeconds * 1000 else {
+            return .rejected("stale_remote_envelope")
+        }
+        let actualPayloadHash = sha256Hex(payload)
+        guard constantTimeEquals(payloadHash, actualPayloadHash) else {
+            return .rejected("bad_remote_payload_hash")
+        }
+        guard let secret = secretForHost(hostID), !secret.isEmpty else {
+            return .rejected("missing_remote_secret")
+        }
+        let expected = remoteEnvelopeSignature(
+            secret: secret,
+            direction: direction,
+            hostID: hostID,
+            keyID: keyID,
+            timestampMS: timestamp,
+            nonce: nonce,
+            payloadSHA256: payloadHash,
+            requestNonce: nil
+        )
+        guard constantTimeEquals(signature, expected) else {
+            return .rejected("bad_remote_signature")
+        }
+        return .remote(payload, RemoteEnvelopeContext(hostID: hostID, keyID: keyID, requestNonce: nonce, sharedSecret: secret))
+    }
+
+    private static func signedRemoteResponse(_ data: Data, context: RemoteEnvelopeContext?) -> Data {
+        guard let context else { return data }
+        return makeRemoteEnvelope(
+            payload: data,
+            secret: context.sharedSecret,
+            hostID: context.hostID,
+            keyID: context.keyID,
+            direction: "response",
+            requestNonce: context.requestNonce
+        )
+    }
+
+    private static func remoteErrorResponse(_ error: String) -> Data {
+        let raw: [String: Any] = ["ok": false, "error": error, "type": "agent-notifier-remote"]
+        return (try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])) ?? Data("{}".utf8)
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func randomHex(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = bytes.withUnsafeMutableBytes { buffer in
+            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+        }
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+
+    static func acceptRemoteNonce(
+        _ context: RemoteEnvelopeContext,
+        replayNonces: inout [String: TimeInterval],
+        now: TimeInterval,
+        skewSeconds: TimeInterval
+    ) -> Bool {
+        replayNonces = replayNonces.filter { now - $0.value <= skewSeconds }
+        let key = "\(context.hostID)|\(context.keyID)|\(context.requestNonce)"
+        guard replayNonces[key] == nil else { return false }
+        replayNonces[key] = now
+        return true
+    }
+
+    private func acceptRemoteNonce(_ context: RemoteEnvelopeContext) -> Bool {
+        Self.acceptRemoteNonce(
+            context,
+            replayNonces: &remoteReplayNonces,
+            now: Date().timeIntervalSince1970,
+            skewSeconds: Self.remoteSkewSeconds
+        )
+    }
+
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        var diff = left.count ^ right.count
+        let count = max(left.count, right.count)
+        for index in 0..<count {
+            let a = index < left.count ? left[index] : 0
+            let b = index < right.count ? right[index] : 0
+            diff |= Int(a ^ b)
+        }
+        return diff == 0
     }
 
     private static func pluginPpid(from raw: [String: Any]) -> Int? {
@@ -354,6 +619,27 @@ class HookServer {
     }
 
     private func processRequest(data: Data, connection: NWConnection) {
+        let decoded = Self.decodeRemoteEnvelope(data: data) { hostID in
+            RemoteManager.shared.cachedRemoteSecret(for: hostID)
+        }
+        let requestData: Data
+        let remoteContext: RemoteEnvelopeContext?
+        switch decoded {
+        case .local(let localData):
+            requestData = localData
+            remoteContext = nil
+        case .remote(let payloadData, let context):
+            guard acceptRemoteNonce(context) else {
+                sendResponse(connection: connection, data: Self.remoteErrorResponse("replayed_remote_envelope"))
+                return
+            }
+            requestData = payloadData
+            remoteContext = context
+        case .rejected(let reason):
+            sendResponse(connection: connection, data: Self.remoteErrorResponse(reason))
+            return
+        }
+
         // Sub-session mode pre-filter (#123, #151): events that arrived through a
         // plugin proxy (`_via_plugin`) or from a Codex native subagent can be
         // merged into the matching main session, hidden, or kept separate per
@@ -361,15 +647,24 @@ class HookServer {
         //
         // Cheap byte probes first — JSONSerialization on every PostToolUse on
         // the main thread is not free.
-        let routed = routeSubsessionPayloadIfNeeded(data: data)
+        let routed = routeSubsessionPayloadIfNeeded(data: requestData)
         if let responseData = routed.responseData {
-            sendResponse(connection: connection, data: responseData)
+            sendResponse(connection: connection, data: responseData, remoteContext: remoteContext)
             return
         }
         let processedData = routed.processedData
 
+        if Self.isRemoteHealthProbe(processedData) {
+            let hostID = Self.remoteHealthHostID(from: processedData)
+            let secret = hostID.flatMap { RemoteManager.shared.cachedRemoteSecret(for: $0) }
+            let response = Self.remoteHealthProbeResponse(for: processedData, sharedSecret: secret)
+                ?? Data(#"{"ok":false,"error":"bad_health_probe","type":"agent-notifier-health"}"#.utf8)
+            sendResponse(connection: connection, data: response, remoteContext: remoteContext)
+            return
+        }
+
         guard let event = HookEvent(from: processedData) else {
-            sendResponse(connection: connection, data: Data("{\"error\":\"parse_failed\"}".utf8))
+            sendResponse(connection: connection, data: Data("{\"error\":\"parse_failed\"}".utf8), remoteContext: remoteContext)
             return
         }
 
@@ -405,7 +700,7 @@ class HookServer {
 
         if let rawSource = event.rawJSON["_source"] as? String,
            SessionSnapshot.normalizedSupportedSource(rawSource) == nil {
-            sendResponse(connection: connection, data: Data("{}".utf8))
+            sendResponse(connection: connection, data: Data("{}".utf8), remoteContext: remoteContext)
             return
         }
 
@@ -415,7 +710,7 @@ class HookServer {
         if let cwd = event.rawJSON["cwd"] as? String,
            !cwd.isEmpty,
            Self.eventMatchesExcludedCwd(cwd) {
-            sendResponse(connection: connection, data: Data("{}".utf8))
+            sendResponse(connection: connection, data: Data("{}".utf8), remoteContext: remoteContext)
             return
         }
 
@@ -431,7 +726,7 @@ class HookServer {
             // Auto-approve safe internal tools without showing UI
             if let toolName = event.toolName, Self.autoApproveTools.contains(toolName) {
                 let response = #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
-                sendResponse(connection: connection, data: Data(response.utf8))
+                sendResponse(connection: connection, data: Data(response.utf8), remoteContext: remoteContext)
                 return
             }
 
@@ -442,13 +737,13 @@ class HookServer {
                     let responseBody = await withCheckedContinuation { continuation in
                         appState.handleAskUserQuestion(event, continuation: continuation)
                     }
-                    self.sendResponse(connection: connection, data: responseBody)
+                    self.sendResponse(connection: connection, data: responseBody, remoteContext: remoteContext)
                 }
                 return
             }
 
             if Self.shouldDeferPermissionRequestToProvider(event) {
-                sendResponse(connection: connection, data: Data("{}".utf8))
+                sendResponse(connection: connection, data: Data("{}".utf8), remoteContext: remoteContext)
                 return
             }
 
@@ -457,7 +752,7 @@ class HookServer {
                 let responseBody = await withCheckedContinuation { continuation in
                     appState.handlePermissionRequest(event, continuation: continuation)
                 }
-                self.sendResponse(connection: connection, data: responseBody)
+                self.sendResponse(connection: connection, data: responseBody, remoteContext: remoteContext)
             }
 
         case .question:
@@ -467,12 +762,12 @@ class HookServer {
                 let responseBody = await withCheckedContinuation { continuation in
                     appState.handleQuestion(event, continuation: continuation)
                 }
-                self.sendResponse(connection: connection, data: responseBody)
+                self.sendResponse(connection: connection, data: responseBody, remoteContext: remoteContext)
             }
 
         case .event:
             appState.handleEvent(event)
-            sendResponse(connection: connection, data: Data("{}".utf8))
+            sendResponse(connection: connection, data: Data("{}".utf8), remoteContext: remoteContext)
         }
     }
 
@@ -529,12 +824,13 @@ class HookServer {
         }
     }
 
-    private func sendResponse(connection: NWConnection, data: Data) {
+    private func sendResponse(connection: NWConnection, data: Data, remoteContext: RemoteEnvelopeContext? = nil) {
         // Mark as responded BEFORE cancel() so the disconnect monitor ignores our own teardown.
         if let context = connectionContexts[ObjectIdentifier(connection)] {
             context.responded = true
         }
-        connection.send(content: data, completion: .contentProcessed { _ in
+        let responseData = Self.signedRemoteResponse(data, context: remoteContext)
+        connection.send(content: responseData, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }

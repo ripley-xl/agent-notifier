@@ -1,5 +1,5 @@
 // ============================================================
-// codeisland-bridge — Native Claude Code hook event forwarder
+// agent-notifier-bridge — native hook event forwarder
 // ============================================================
 // Replaces shell script + nc with:
 // • Proper JSON parsing (no string manipulation)
@@ -12,7 +12,7 @@
 
 import Foundation
 import Darwin
-import CodeIslandCore
+import AgentNotifierCore
 
 // MARK: - Global Safety Net
 
@@ -102,7 +102,7 @@ func debugLog(_ message: String) {
     guard ProcessInfo.processInfo.environment["CODEISLAND_DEBUG"] != nil else { return }
     let ts = ISO8601DateFormatter().string(from: Date())
     let line = "[\(ts)] \(message)\n"
-    let path = "/tmp/codeisland-bridge.log"
+    let path = "/tmp/agent-notifier-bridge.log"
     if let handle = FileHandle(forWritingAtPath: path) {
         handle.seekToEndOfFile()
         handle.write(Data(line.utf8))
@@ -266,7 +266,7 @@ if json["session_id"] == nil {
 }
 
 // Google Antigravity sends the transcript path as camelCase `transcriptPath`;
-// the rest of CodeIsland reads snake_case `transcript_path` (used by the JSONL
+// the rest of Agent Notifier reads snake_case `transcript_path` (used by the JSONL
 // tailer + cwd inference). Bridge the alias when only the camelCase form exists.
 if json["transcript_path"] == nil, let tp = nonEmptyString(json["transcriptPath"]) {
     json["transcript_path"] = tp

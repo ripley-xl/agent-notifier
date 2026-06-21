@@ -1,5 +1,5 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 
 struct CodexPermissionRules {
     private let fileManager: FileManager

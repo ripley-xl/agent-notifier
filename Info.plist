@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key>
-	<string>CodeIsland</string>
+	<string>agent-notifier</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.codeisland.app</string>
+	<string>com.agentnotifier.app</string>
 	<key>CFBundleName</key>
-	<string>CodeIsland</string>
+	<string>Agent Notifier</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -26,15 +26,15 @@
 		<true/>
 	</dict>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>CodeIsland needs to control terminal apps to jump to the correct window and tab when you click a session.</string>
+	<string>Agent Notifier needs to control terminal apps to jump to the correct window and tab when you click a session.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>CodeIsland uses Bluetooth to mirror the island onto Buddy.</string>
+	<string>Agent Notifier uses Bluetooth to mirror the island onto Buddy.</string>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://raw.githubusercontent.com/wxtsky/CodeIsland/main/appcast.xml</string>
+	<string>https://raw.githubusercontent.com/ripley-xl/agent-notifier/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>oqLtx5s2hc8Xgsp4rEuTwnQ8UGRT4ma4tjlf+1i3YHA=</string>
 	<key>SUScheduledCheckInterval</key>
@@ -44,6 +44,6 @@
 		<string>_codeisland._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CodeIsland advertises itself on the local network so iPhone can mirror the island state.</string>
+	<string>Agent Notifier advertises itself on the local network so iPhone can mirror the island state.</string>
 </dict>
 </plist>

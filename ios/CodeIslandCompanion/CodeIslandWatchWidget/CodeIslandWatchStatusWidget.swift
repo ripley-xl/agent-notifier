@@ -6,7 +6,7 @@ struct CodeIslandWatchStatusWidget: Widget {
         StaticConfiguration(kind: "CodeIslandWatchStatusWidget", provider: CodeIslandWatchTimelineProvider()) { entry in
             CodeIslandWatchWidgetView(entry: entry)
         }
-        .configurationDisplayName("Code Island")
+        .configurationDisplayName("Agent Notifier")
         .description("显示当前 Mac 会话状态。")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
     }

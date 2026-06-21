@@ -2,12 +2,15 @@ import Combine
 import Foundation
 import MultipeerConnectivity
 import os
-import CodeIslandCore
+import AgentNotifierCore
 
 @MainActor
 final class AppleCompanionPublisher: NSObject, ObservableObject {
     static let shared = AppleCompanionPublisher()
 
+    // Keep the legacy Multipeer service type until the companion app ships a
+    // matching browser migration. The visible peer name below uses the new app
+    // name.
     private static let serviceType = "codeisland"
     private static let log = Logger(subsystem: "com.codeisland", category: "apple-companion")
 
@@ -50,7 +53,7 @@ final class AppleCompanionPublisher: NSObject, ObservableObject {
 
     private override init() {
         let hostName = Host.current().localizedName ?? "Mac"
-        let displayName = "CodeIsland \(hostName)"
+        let displayName = "Agent Notifier \(hostName)"
         self.peerID = MCPeerID(displayName: String(displayName.prefix(63)))
         super.init()
         self.session.delegate = self

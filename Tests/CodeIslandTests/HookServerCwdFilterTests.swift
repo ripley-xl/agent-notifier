@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 /// Coverage for the cwd-substring blocklist that powers Settings → Behavior →
 /// "Ignore Hooks From Paths" (#125). The matcher itself is a tiny pure function

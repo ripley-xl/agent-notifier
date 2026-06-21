@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-@testable import CodeIslandCore
+@testable import AgentNotifier
+@testable import AgentNotifierCore
 
 @MainActor
 final class AppStateCodexAppServerTests: XCTestCase {

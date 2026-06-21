@@ -3,7 +3,7 @@ import CoreServices
 import os.log
 import SQLite3
 import CryptoKit
-import CodeIslandCore
+import AgentNotifierCore
 
 private let log = Logger(subsystem: "com.codeisland", category: "AppState")
 
@@ -45,6 +45,16 @@ final class AppState {
     var activeSessionId: String?
     var permissionQueue: [PermissionRequest] = []
     var questionQueue: [QuestionRequest] = []
+    @ObservationIgnored
+    var onPermissionQueued: ((PermissionRequest) -> Void)?
+    @ObservationIgnored
+    var onPermissionResolved: ((PermissionRequest) -> Void)?
+    @ObservationIgnored
+    var onQuestionQueued: ((QuestionRequest) -> Void)?
+    @ObservationIgnored
+    var onQuestionUpdated: ((QuestionRequest) -> Void)?
+    @ObservationIgnored
+    var onQuestionResolved: ((QuestionRequest) -> Void)?
 
     @ObservationIgnored
     private(set) var recentHookEvents: [DiagnosticHookEvent] = []
@@ -138,6 +148,18 @@ final class AppState {
         }
     }
     private var modelReadRetryAt: [String: Date] = [:]
+
+    private func isRemoteInteraction(sessionId: String, event: HookEvent) -> Bool {
+        if let remoteHostId = event.rawJSON["_remote_host_id"] as? String,
+           !remoteHostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return sessions[sessionId]?.isRemote == true
+    }
+
+    private func shouldKeepSessionListForPermission(sessionId: String, event: HookEvent) -> Bool {
+        surface == .sessionList && !isRemoteInteraction(sessionId: sessionId, event: event)
+    }
 
     private var dismissedPermissionSessionIds: Set<String> = []
     private func nextVisiblePermissionIndex() -> Int? {
@@ -1022,6 +1044,13 @@ final class AppState {
         refreshDerivedState()
     }
 
+    func sendRemotePrompt(sessionId: String, prompt: String) async -> RemoteControlResult {
+        guard let session = sessions[sessionId] else {
+            return RemoteControlResult(ok: false, message: "Session not found")
+        }
+        return await RemoteControlManager.sendPrompt(prompt, to: session)
+    }
+
     private func executeEffect(_ effect: SideEffect, sessionId: String) {
         switch effect {
         case .playSound(let eventName):
@@ -1094,19 +1123,22 @@ final class AppState {
         // Show UI only if this is the first (or only) queued item
         if permissionQueue.count == 1 {
             activeSessionId = sessionId
-            // If user is already browsing the session list, keep them there and
-            // let inline controls handle approval without stealing focus.
-            if surface != .sessionList {
+            // Local approvals can stay inline while the user browses the session
+            // list. Remote SSH approvals must surface as a blocking card because
+            // they often are the only visible human-intervention path.
+            if !shouldKeepSessionListForPermission(sessionId: sessionId, event: event) {
                 surface = .approvalCard(sessionId: sessionId)
             }
             SoundManager.shared.handleEvent("PermissionRequest")
         }
+        onPermissionQueued?(request)
         refreshDerivedState()
     }
 
     func approvePermission(always: Bool = false) {
         guard !permissionQueue.isEmpty else { return }
         let pending = permissionQueue.removeFirst()
+        onPermissionResolved?(pending)
         let sessionId = pending.event.sessionId ?? "default"
         dismissedPermissionSessionIds.remove(sessionId)
         let responseData: Data
@@ -1199,6 +1231,7 @@ final class AppState {
                     (question: $0.payload.question, answer: askState.answers[$0.answerKey] ?? "")
                 })
             } else {
+                onQuestionUpdated?(questionQueue[0])
                 refreshDerivedState()
             }
             return
@@ -1259,6 +1292,7 @@ final class AppState {
     func denyPermission() {
         guard !permissionQueue.isEmpty else { return }
         let pending = permissionQueue.removeFirst()
+        onPermissionResolved?(pending)
         let sessionId = pending.event.sessionId ?? "default"
         dismissedPermissionSessionIds.remove(sessionId)
         let response = #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}"#
@@ -1322,6 +1356,7 @@ final class AppState {
             }
             SoundManager.shared.handleEvent("PermissionRequest")
         }
+        onQuestionQueued?(request)
         refreshDerivedState()
     }
 
@@ -1343,6 +1378,7 @@ final class AppState {
                 let questionText = item["question"] as? String ?? "Question"
                 let header = item["header"] as? String
                 let multiSelect = item["multiSelect"] as? Bool ?? false
+                let isSecret = item["isSecret"] as? Bool ?? false
                 var optionLabels: [String]?
                 var optionDescs: [String]?
                 if let opts = item["options"] as? [[String: Any]] {
@@ -1355,7 +1391,8 @@ final class AppState {
                     question: questionText,
                     options: optionLabels,
                     descriptions: optionDescs,
-                    header: header
+                    header: header,
+                    isSecret: isSecret
                 )
                 // Claude Code's mapToolResultToToolResultBlockParam looks up answers by
                 // question text: `answers[question.question]`. Using header as the key
@@ -1376,6 +1413,7 @@ final class AppState {
 
         if askItems.isEmpty {
             let questionText = event.toolInput?["question"] as? String ?? "Question"
+            let isSecret = event.toolInput?["isSecret"] as? Bool ?? false
             var options: [String]?
             if let stringOpts = event.toolInput?["options"] as? [String] {
                 options = stringOpts
@@ -1383,7 +1421,7 @@ final class AppState {
                 options = dictOpts.compactMap { $0["label"] as? String }
             }
             if !questionText.isEmpty {
-                let payload = QuestionPayload(question: questionText, options: options)
+                let payload = QuestionPayload(question: questionText, options: options, isSecret: isSecret)
                 askItems = [AskUserQuestionItem(payload: payload, answerKey: "answer", multiSelect: false)]
             }
         }
@@ -1434,7 +1472,71 @@ final class AppState {
             }
             SoundManager.shared.handleEvent("PermissionRequest")
         }
+        onQuestionQueued?(request)
         refreshDerivedState()
+    }
+
+    @discardableResult
+    func bringPendingPermissionToFront(sessionId: String) -> Bool {
+        guard let index = permissionQueue.firstIndex(where: { ($0.event.sessionId ?? "default") == sessionId }) else {
+            return false
+        }
+        if index != 0 {
+            let request = permissionQueue.remove(at: index)
+            permissionQueue.insert(request, at: 0)
+        }
+        activeSessionId = sessionId
+        if let event = permissionQueue.first?.event,
+           !shouldKeepSessionListForPermission(sessionId: sessionId, event: event) {
+            surface = .approvalCard(sessionId: sessionId)
+        }
+        refreshDerivedState()
+        return true
+    }
+
+    @discardableResult
+    func bringPendingQuestionToFront(sessionId: String) -> Bool {
+        guard let index = questionQueue.firstIndex(where: { ($0.event.sessionId ?? "default") == sessionId }) else {
+            return false
+        }
+        if index != 0 {
+            let request = questionQueue.remove(at: index)
+            questionQueue.insert(request, at: 0)
+        }
+        activeSessionId = sessionId
+        surface = .questionCard(sessionId: sessionId)
+        refreshDerivedState()
+        return true
+    }
+
+    @discardableResult
+    func handleInteractiveNotificationAction(kind: String, action: String, sessionId: String, text: String? = nil) -> Bool {
+        switch (kind, action) {
+        case ("permission", "allow"):
+            guard bringPendingPermissionToFront(sessionId: sessionId) else { return false }
+            approvePermission()
+            return true
+        case ("permission", "allowAlways"):
+            guard bringPendingPermissionToFront(sessionId: sessionId) else { return false }
+            approvePermission(always: true)
+            return true
+        case ("permission", "deny"):
+            guard bringPendingPermissionToFront(sessionId: sessionId) else { return false }
+            denyPermission()
+            return true
+        case ("question", "reply"):
+            let answer = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !answer.isEmpty, bringPendingQuestionToFront(sessionId: sessionId) else { return false }
+            guard questionQueue.first?.currentQuestionPayload.isSecret != true else { return false }
+            answerCompanionQuestion(answer)
+            return true
+        case ("question", "skip"):
+            guard bringPendingQuestionToFront(sessionId: sessionId) else { return false }
+            skipQuestion()
+            return true
+        default:
+            return false
+        }
     }
 
     func answerQuestion(_ answer: String) {
@@ -1448,6 +1550,7 @@ final class AppState {
         // Codex app-server questions reply over the JSON-RPC client, not a hook.
         if questionQueue[0].isCodexAppServer {
             let pending = questionQueue.removeFirst()
+            onQuestionResolved?(pending)
             let answerKey = pending.askUserQuestionState?.items.first?.answerKey
                 ?? pending.question.header ?? "answer"
             pending.resolveCodexAppServer([answerKey: [answer]])
@@ -1458,6 +1561,7 @@ final class AppState {
             return
         }
         let pending = questionQueue.removeFirst()
+        onQuestionResolved?(pending)
         let responseData: Data
         if pending.isFromPermission {
             let answerKey = pending.question.header ?? "answer"
@@ -1499,6 +1603,7 @@ final class AppState {
         // Codex app-server questions reply over the JSON-RPC client, not a hook.
         if questionQueue[0].isCodexAppServer {
             let pending = questionQueue.removeFirst()
+            onQuestionResolved?(pending)
             var answersByKey: [String: [String]] = [:]
             if let askState = pending.askUserQuestionState {
                 // Match by position — the wizard collects answers in item order.
@@ -1517,6 +1622,7 @@ final class AppState {
             return
         }
         let pending = questionQueue.removeFirst()
+        onQuestionResolved?(pending)
         let responseData: Data
         if pending.isFromPermission {
             var answersDict: [String: String] = [:]
@@ -1587,6 +1693,7 @@ final class AppState {
     func skipQuestion() {
         guard !questionQueue.isEmpty else { return }
         let pending = questionQueue.removeFirst()
+        onQuestionResolved?(pending)
         if pending.isCodexAppServer {
             // No "skip" verb in the Codex protocol — abandon the request so the
             // server stops waiting (it will re-prompt or fall back to its TUI).
@@ -1611,11 +1718,16 @@ final class AppState {
     private func drainPermissions(forSession sessionId: String, reason: String = "unknown") {
         dismissedPermissionSessionIds.remove(sessionId)
         let denyResponse = Data(#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}"#.utf8)
+        var drained: [PermissionRequest] = []
         permissionQueue.removeAll { item in
             guard item.event.sessionId == sessionId else { return false }
-            log.notice("⚠️ permission deny reason=drainPermissions(\(reason, privacy: .public)) session=\(sessionId, privacy: .public) toolUseId=\(item.toolUseId ?? "nil", privacy: .public) tool=\(item.event.toolName ?? "nil", privacy: .public)")
-            item.continuation.resume(returning: denyResponse)
+            drained.append(item)
             return true
+        }
+        for item in drained {
+            log.notice("⚠️ permission deny reason=drainPermissions(\(reason, privacy: .public)) session=\(sessionId, privacy: .public) toolUseId=\(item.toolUseId ?? "nil", privacy: .public) tool=\(item.event.toolName ?? "nil", privacy: .public)")
+            onPermissionResolved?(item)
+            item.continuation.resume(returning: denyResponse)
         }
     }
 
@@ -1640,8 +1752,13 @@ final class AppState {
     /// Drain all queued questions for a specific session.
     /// AskUserQuestion-derived requests are denied; notification questions return empty.
     private func drainQuestions(forSession sessionId: String, reason: String = "unknown") {
+        var drained: [QuestionRequest] = []
         questionQueue.removeAll { item in
             guard item.event.sessionId == sessionId else { return false }
+            drained.append(item)
+            return true
+        }
+        for item in drained {
             if item.isCodexAppServer {
                 // Abandon the Codex app-server request so the server stops waiting.
                 item.resolveCodexAppServer(nil)
@@ -1653,7 +1770,7 @@ final class AppState {
             } else {
                 item.resolution.resumeHook(returning: Data("{}".utf8))
             }
-            return true
+            onQuestionResolved?(item)
         }
     }
 
@@ -1665,8 +1782,9 @@ final class AppState {
             permissionQueue.insert(next, at: 0)
             let sid = next.event.sessionId ?? "default"
             activeSessionId = sid
-            // When the session list is open, keep it open; approvals can be handled inline.
-            if surface != .sessionList {
+            // Keep the local inline-list behavior, but never hide remote SSH
+            // approvals behind the session list.
+            if !shouldKeepSessionListForPermission(sessionId: sid, event: next.event) {
                 surface = .approvalCard(sessionId: sid)
             }
             return true

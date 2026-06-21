@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 final class ESP32ProtocolTests: XCTestCase {
     // MARK: - Source folding

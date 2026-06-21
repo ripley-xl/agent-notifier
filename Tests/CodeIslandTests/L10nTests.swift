@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 final class L10nTests: XCTestCase {
     override func setUp() {
@@ -41,7 +41,7 @@ final class L10nTests: XCTestCase {
         XCTAssertEqual(L10n.shared["behavior"], "Davranış")
         XCTAssertEqual(L10n.shared["appearance"], "Görünüm")
         XCTAssertEqual(L10n.shared["language"], "Dil")
-        XCTAssertEqual(L10n.shared["settings_title"], "CodeIsland Ayarları")
+        XCTAssertEqual(L10n.shared["settings_title"], "Agent Notifier Ayarları")
         XCTAssertEqual(L10n.shared["quit"], "Çık")
     }
 
@@ -52,7 +52,7 @@ final class L10nTests: XCTestCase {
         XCTAssertEqual(L10n.shared["behavior"], "동작")
         XCTAssertEqual(L10n.shared["appearance"], "외관")
         XCTAssertEqual(L10n.shared["language"], "언어")
-        XCTAssertEqual(L10n.shared["settings_title"], "CodeIsland 설정")
+        XCTAssertEqual(L10n.shared["settings_title"], "Agent Notifier 설정")
         XCTAssertEqual(L10n.shared["quit"], "종료")
     }
 
@@ -63,7 +63,7 @@ final class L10nTests: XCTestCase {
         XCTAssertEqual(L10n.shared["behavior"], "動作")
         XCTAssertEqual(L10n.shared["appearance"], "外観")
         XCTAssertEqual(L10n.shared["language"], "言語")
-        XCTAssertEqual(L10n.shared["settings_title"], "CodeIsland 設定")
+        XCTAssertEqual(L10n.shared["settings_title"], "Agent Notifier 設定")
         XCTAssertEqual(L10n.shared["quit"], "終了")
     }
 
@@ -100,7 +100,7 @@ final class L10nTests: XCTestCase {
 
         let updateAvailable = L10n.shared["update_available_body"]
         let formattedUpdate = String(format: updateAvailable, "1.0.19", "1.0.18")
-        XCTAssertEqual(formattedUpdate, "CodeIsland 1.0.19 mevcut (şimdiki: 1.0.18). İndirmek ister misiniz?")
+        XCTAssertEqual(formattedUpdate, "Agent Notifier 1.0.19 mevcut (şimdiki: 1.0.18). İndirmek ister misiniz?")
     }
 
     func testKoreanNumericPlaceholdersWork() {
@@ -112,7 +112,7 @@ final class L10nTests: XCTestCase {
 
         let updateAvailable = L10n.shared["update_available_body"]
         let formattedUpdate = String(format: updateAvailable, "1.0.19", "1.0.18")
-        XCTAssertEqual(formattedUpdate, "CodeIsland 1.0.19 버전을 사용할 수 있습니다(현재: 1.0.18). 다운로드하시겠습니까?")
+        XCTAssertEqual(formattedUpdate, "Agent Notifier 1.0.19 버전을 사용할 수 있습니다(현재: 1.0.18). 다운로드하시겠습니까?")
     }
 
     func testJapaneseNumericPlaceholdersWork() {
@@ -124,6 +124,6 @@ final class L10nTests: XCTestCase {
 
         let updateAvailable = L10n.shared["update_available_body"]
         let formattedUpdate = String(format: updateAvailable, "1.0.19", "1.0.18")
-        XCTAssertEqual(formattedUpdate, "CodeIsland 1.0.19 が利用可能です (現在: 1.0.18)。ダウンロードしますか？")
+        XCTAssertEqual(formattedUpdate, "Agent Notifier 1.0.19 が利用可能です (現在: 1.0.18)。ダウンロードしますか？")
     }
 }

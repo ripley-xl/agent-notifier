@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 final class CodexNativeSubagentRoutingTests: XCTestCase {
     func testCodexSubagentSessionStartDoesNotResetParentSession() throws {

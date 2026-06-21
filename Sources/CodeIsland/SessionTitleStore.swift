@@ -1,5 +1,5 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 
 struct ResolvedSessionTitle: Sendable, Equatable {
     let title: String

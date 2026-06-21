@@ -6,7 +6,9 @@ if [ -d /Applications/Xcode.app/Contents/Developer ]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 
-APP_NAME="CodeIsland"
+APP_NAME="Agent Notifier"
+APP_EXECUTABLE="agent-notifier"
+BRIDGE_EXECUTABLE="agent-notifier-bridge"
 BUILD_DIR=".build/release"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 ICON_CATALOG="Assets.xcassets"
@@ -84,10 +86,10 @@ build_mac() {
     mkdir -p "$APP_BUNDLE/Contents/Resources"
     mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 
-    lipo -create "$ARM_DIR/$APP_NAME" "$X86_DIR/$APP_NAME" \
-         -output "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    lipo -create "$ARM_DIR/codeisland-bridge" "$X86_DIR/codeisland-bridge" \
-         -output "$APP_BUNDLE/Contents/Helpers/codeisland-bridge"
+    lipo -create "$ARM_DIR/$APP_EXECUTABLE" "$X86_DIR/$APP_EXECUTABLE" \
+         -output "$APP_BUNDLE/Contents/MacOS/$APP_EXECUTABLE"
+    lipo -create "$ARM_DIR/$BRIDGE_EXECUTABLE" "$X86_DIR/$BRIDGE_EXECUTABLE" \
+         -output "$APP_BUNDLE/Contents/Helpers/$BRIDGE_EXECUTABLE"
     cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 
     echo "Embedding frameworks..."
@@ -101,9 +103,9 @@ build_mac() {
 
     # Add rpath so executables can locate embedded frameworks.
     install_name_tool -add_rpath "@executable_path/../Frameworks" \
-        "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null || true
+        "$APP_BUNDLE/Contents/MacOS/$APP_EXECUTABLE" 2>/dev/null || true
     install_name_tool -add_rpath "@executable_path/../../Frameworks" \
-        "$APP_BUNDLE/Contents/Helpers/codeisland-bridge" 2>/dev/null || true
+        "$APP_BUNDLE/Contents/Helpers/$BRIDGE_EXECUTABLE" 2>/dev/null || true
 
     echo "Compiling app icon assets..."
     xcrun actool \
@@ -129,7 +131,7 @@ build_mac() {
         fi
     done
 
-    ENTITLEMENTS="CodeIsland.entitlements"
+    ENTITLEMENTS="AgentNotifier.entitlements"
 
     # Use SIGN_ID env var, or auto-detect: prefer "Developer ID Application" for distribution,
     # fall back to any valid identity, then ad-hoc
@@ -145,42 +147,50 @@ build_mac() {
     fi
 
     echo "Code signing ($SIGN_ID)..."
+    CODESIGN_ARGS=(--force --sign "$SIGN_ID")
+    if [ "$SIGN_ID" != "-" ]; then
+        CODESIGN_ARGS=(--force --options runtime --sign "$SIGN_ID")
+    else
+        echo "Local ad-hoc builds skip hardened runtime so embedded Sparkle can load without a Developer ID Team ID"
+    fi
+
     # Sign embedded frameworks first (inside-out).
     SPARKLE_FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
     # Sign nested helpers inside Sparkle before the framework itself.
     for xpc in "$SPARKLE_FW/Versions/B/XPCServices/"*.xpc; do
         [ -e "$xpc" ] || continue
-        codesign --force --options runtime --sign "$SIGN_ID" "$xpc"
+        codesign "${CODESIGN_ARGS[@]}" "$xpc"
     done
     if [ -d "$SPARKLE_FW/Versions/B/Updater.app" ]; then
-        codesign --force --options runtime --sign "$SIGN_ID" "$SPARKLE_FW/Versions/B/Updater.app"
+        codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app"
     fi
     if [ -e "$SPARKLE_FW/Versions/B/Autoupdate" ]; then
-        codesign --force --options runtime --sign "$SIGN_ID" "$SPARKLE_FW/Versions/B/Autoupdate"
+        codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Autoupdate"
     fi
-    codesign --force --options runtime --sign "$SIGN_ID" "$SPARKLE_FW"
+    codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FW"
 
-    codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE/Contents/Helpers/codeisland-bridge"
-    codesign --force --options runtime --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
+    codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE/Contents/Helpers/$BRIDGE_EXECUTABLE"
+    codesign "${CODESIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
 
     if [ "$NOTARIZE" = true ] && [[ "$SIGN_ID" == *"Developer ID"* ]]; then
+        NOTARY_PROFILE="${NOTARY_PROFILE:-AgentNotifier}"
         echo "Creating ZIP for notarization..."
-        ZIP_PATH="$BUILD_DIR/$APP_NAME.zip"
+        ZIP_PATH="$BUILD_DIR/AgentNotifier.zip"
         ditto -c -k --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
         echo "Submitting for notarization..."
-        if xcrun notarytool submit "$ZIP_PATH" --keychain-profile "CodeIsland" --wait 2>&1 | tee /dev/stderr | grep -q "status: Accepted"; then
+        if xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee /dev/stderr | grep -q "status: Accepted"; then
             echo "Stapling notarization ticket..."
             xcrun stapler staple "$APP_BUNDLE"
         else
-            echo "ERROR: Notarization failed. Run 'xcrun notarytool log <submission-id> --keychain-profile CodeIsland' for details."
+            echo "ERROR: Notarization failed. Run 'xcrun notarytool log <submission-id> --keychain-profile $NOTARY_PROFILE' for details."
             rm -f "$ZIP_PATH"
             exit 1
         fi
         rm -f "$ZIP_PATH"
 
         echo "Creating DMG..."
-        DMG_PATH="$BUILD_DIR/$APP_NAME.dmg"
+        DMG_PATH="$BUILD_DIR/AgentNotifier.dmg"
         rm -f "$DMG_PATH"
         if command -v create-dmg >/dev/null 2>&1; then
             create-dmg \
@@ -209,7 +219,7 @@ build_mac() {
 
         codesign --force --sign "$SIGN_ID" "$DMG_PATH"
         echo "Notarizing DMG..."
-        if xcrun notarytool submit "$DMG_PATH" --keychain-profile "CodeIsland" --wait 2>&1 | tee /dev/stderr | grep -q "status: Accepted"; then
+        if xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee /dev/stderr | grep -q "status: Accepted"; then
             xcrun stapler staple "$DMG_PATH"
             echo "DMG ready: $DMG_PATH"
         else

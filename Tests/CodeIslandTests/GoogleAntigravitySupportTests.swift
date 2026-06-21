@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 
 /// Locks in the wire-level pieces of Google Antigravity support (#215). Google
 /// Antigravity is a Gemini-based IDE/CLI and a SEPARATE product from the existing
@@ -106,7 +106,7 @@ final class GoogleAntigravitySupportTests: XCTestCase {
             XCTAssertNotNil(hook["timeout"])
             let command = try XCTUnwrap(hook["command"] as? String)
             // stdin lacks hook_event_name, so the command MUST carry --event.
-            XCTAssertTrue(command.contains("codeisland-bridge --source google-antigravity"))
+            XCTAssertTrue(command.contains("agent-notifier-bridge --source google-antigravity"))
             XCTAssertTrue(command.contains("--event \(event)"))
         }
 

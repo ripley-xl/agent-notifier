@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 
 @MainActor
 final class AppStatePermissionFlowTests: XCTestCase {
@@ -132,6 +132,100 @@ final class AppStatePermissionFlowTests: XCTestCase {
         let secondResponse = await secondResponseTask.value
         XCTAssertEqual(try extractPermissionBehavior(from: secondResponse), "allow")
         XCTAssertEqual(appState.permissionQueue.count, 0)
+    }
+
+    func testRemoteHostDisconnectDrainsOnlyThatHostsPendingPermissions() async throws {
+        let appState = AppState()
+
+        let eventA = try makePermissionRequestEvent(
+            sessionId: "session-a",
+            toolName: "Bash",
+            remoteHostID: "host-a"
+        )
+        let eventB = try makePermissionRequestEvent(
+            sessionId: "session-b",
+            toolName: "Read",
+            remoteHostID: "host-b"
+        )
+
+        let responseTaskA = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handlePermissionRequest(eventA, continuation: continuation)
+            }
+        }
+        let responseTaskB = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handlePermissionRequest(eventB, continuation: continuation)
+            }
+        }
+
+        await Task.yield()
+
+        XCTAssertEqual(appState.permissionQueue.count, 2)
+        XCTAssertEqual(appState.sessions[eventA.sessionId ?? ""]?.remoteHostId, "host-a")
+        XCTAssertEqual(appState.sessions[eventB.sessionId ?? ""]?.remoteHostId, "host-b")
+
+        appState.removeRemoteSessions(hostId: "host-a")
+
+        let responseA = await responseTaskA.value
+        XCTAssertEqual(try extractPermissionBehavior(from: responseA), "deny")
+        XCTAssertEqual(appState.permissionQueue.count, 1)
+        XCTAssertNil(appState.sessions[eventA.sessionId ?? ""])
+        XCTAssertEqual(appState.sessions[eventB.sessionId ?? ""]?.status, .waitingApproval)
+        XCTAssertEqual(appState.surface, .approvalCard(sessionId: eventB.sessionId ?? ""))
+        await assertTaskNotResolved(responseTaskB)
+
+        appState.removeRemoteSessions(hostId: "host-b")
+        let responseB = await responseTaskB.value
+        XCTAssertEqual(try extractPermissionBehavior(from: responseB), "deny")
+        XCTAssertEqual(appState.permissionQueue.count, 0)
+    }
+
+    func testLocalPermissionKeepsOpenSessionListSurface() async throws {
+        let appState = AppState()
+        let event = try makePermissionRequestEvent(sessionId: "local-session-list", toolName: "Bash")
+        appState.surface = .sessionList
+
+        let responseTask = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handlePermissionRequest(event, continuation: continuation)
+            }
+        }
+
+        await Task.yield()
+
+        XCTAssertEqual(appState.permissionQueue.count, 1)
+        XCTAssertEqual(appState.surface, .sessionList)
+
+        appState.handlePeerDisconnect(sessionId: "local-session-list")
+        let response = await responseTask.value
+        XCTAssertEqual(try extractPermissionBehavior(from: response), "deny")
+    }
+
+    func testRemotePermissionOverridesOpenSessionListSurface() async throws {
+        let appState = AppState()
+        let event = try makePermissionRequestEvent(
+            sessionId: "remote-session-list",
+            toolName: "Bash",
+            remoteHostID: "host-session-list"
+        )
+        let remoteSessionId = try XCTUnwrap(event.sessionId)
+        appState.surface = .sessionList
+
+        let responseTask = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handlePermissionRequest(event, continuation: continuation)
+            }
+        }
+
+        await Task.yield()
+
+        XCTAssertEqual(appState.permissionQueue.count, 1)
+        XCTAssertEqual(appState.surface, .approvalCard(sessionId: remoteSessionId))
+
+        appState.approvePermission()
+        let response = await responseTask.value
+        XCTAssertEqual(try extractPermissionBehavior(from: response), "allow")
     }
 
     func testBuddyApproveCommandResolvesPendingPermission() async throws {
@@ -395,7 +489,8 @@ final class AppStatePermissionFlowTests: XCTestCase {
         sessionId: String,
         toolName: String,
         toolInput: [String: Any] = ["command": "echo test"],
-        source: String? = nil
+        source: String? = nil,
+        remoteHostID: String? = nil
     ) throws -> HookEvent {
         var payload: [String: Any] = [
             "hook_event_name": "PermissionRequest",
@@ -405,6 +500,10 @@ final class AppStatePermissionFlowTests: XCTestCase {
         ]
         if let source {
             payload["_source"] = source
+        }
+        if let remoteHostID {
+            payload["_remote_host_id"] = remoteHostID
+            payload["_remote_host_name"] = remoteHostID
         }
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard let event = HookEvent(from: data) else {

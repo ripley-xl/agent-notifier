@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 final class GlobalHotKeyManagerTests: XCTestCase {
     func testCarbonModifiersMapsCommandShift() {

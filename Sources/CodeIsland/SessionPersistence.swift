@@ -1,5 +1,5 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 
 struct PersistedSession: Codable {
     let sessionId: String
@@ -37,8 +37,8 @@ enum SessionPersistence {
     private static let dirPath = FileManager.default.homeDirectoryForCurrentUser.path + "/.codeisland"
     private static let filePath = dirPath + "/sessions.json"
 
-    static func save(_ sessions: [String: SessionSnapshot]) {
-        let persisted: [PersistedSession] = sessions.compactMap { (id, s) in
+    static func persistedSessions(from sessions: [String: SessionSnapshot]) -> [PersistedSession] {
+        sessions.compactMap { (id, s) in
             guard !s.isRemote else { return nil }
             return PersistedSession(
                 sessionId: id,
@@ -69,6 +69,10 @@ enum SessionPersistence {
                 lastActivity: s.lastActivity
             )
         }
+    }
+
+    static func save(_ sessions: [String: SessionSnapshot]) {
+        let persisted = persistedSessions(from: sessions)
         do {
             try FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
             let encoder = JSONEncoder()

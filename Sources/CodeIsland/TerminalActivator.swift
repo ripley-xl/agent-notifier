@@ -1,6 +1,6 @@
 import AppKit
 import ApplicationServices
-import CodeIslandCore
+import AgentNotifierCore
 
 /// Activates the terminal window/tab running a specific Claude Code session.
 /// Supports tab-level switching for: Ghostty, iTerm2, Terminal.app, WezTerm, kitty.

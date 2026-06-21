@@ -1,5 +1,5 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 
 extension AppState {
     /// Start watching a session's transcript file for appended lines. Safe to call

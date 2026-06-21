@@ -1,6 +1,8 @@
-# Code Island Buddy
+# Agent Notifier Buddy
 
-This is the Xcode project for the Code Island iPhone, Live Activity, and Apple Watch Buddy.
+This is the Xcode project for the Agent Notifier iPhone, Live Activity, and Apple Watch Buddy.
+
+The project and target names still use `CodeIslandCompanion` as compatibility names during the migration.
 
 For the product overview, setup guide, protocol notes, and screenshots, see:
 

@@ -1,6 +1,6 @@
 import Foundation
 import os.log
-import CodeIslandCore
+import AgentNotifierCore
 
 private let log = Logger(subsystem: "com.codeisland", category: "PermissionDeny")
 
@@ -61,6 +61,7 @@ extension AppState {
 
         let stale = permissionQueue.remove(at: staleIndex)
         log.notice("⚠️ permission deny reason=resolveToolUseIfCompleted session=\(stale.event.sessionId ?? "nil", privacy: .public) toolUseId=\(toolUseId, privacy: .public) tool=\(stale.event.toolName ?? "nil", privacy: .public) triggerEvent=\(normalized, privacy: .public)")
+        onPermissionResolved?(stale)
         let denyBody = #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}"#
         stale.continuation.resume(returning: Data(denyBody.utf8))
 
@@ -110,13 +111,18 @@ extension AppState {
         } ?? false
 
         let allowBody = #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
+        var resolved: [PermissionRequest] = []
         permissionQueue.removeAll { item in
             guard (item.event.sessionId ?? "default") == sessionId,
                   item.toolUseId?.isEmpty ?? true
             else { return false }
-            log.notice("✅ permission approve reason=resolveOrphanPermissionsOnActivity session=\(sessionId, privacy: .public) tool=\(item.event.toolName ?? "nil", privacy: .public) triggerEvent=\(normalized, privacy: .public)")
-            item.continuation.resume(returning: Data(allowBody.utf8))
+            resolved.append(item)
             return true
+        }
+        for item in resolved {
+            log.notice("✅ permission approve reason=resolveOrphanPermissionsOnActivity session=\(sessionId, privacy: .public) tool=\(item.event.toolName ?? "nil", privacy: .public) triggerEvent=\(normalized, privacy: .public)")
+            onPermissionResolved?(item)
+            item.continuation.resume(returning: Data(allowBody.utf8))
         }
 
         // If the card we were showing was a drained orphan, advance to the next pending

@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import os
-import CodeIslandCore
+import AgentNotifierCore
 
 /// Turns a button press from Buddy (1-byte `sourceId`) into a real
 /// "focus that agent's terminal/window" action.

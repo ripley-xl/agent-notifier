@@ -1,5 +1,5 @@
 import Foundation
-import CodeIslandCore
+import AgentNotifierCore
 
 struct PermissionRequest {
     let event: HookEvent
@@ -95,6 +95,14 @@ struct QuestionRequest {
     var isCodexAppServer: Bool {
         if case .codexAppServer = resolution { return true }
         return false
+    }
+
+    var currentQuestionPayload: QuestionPayload {
+        guard let askState = askUserQuestionState, !askState.items.isEmpty else {
+            return question
+        }
+        let index = askState.items.firstIndex { askState.answers[$0.answerKey] == nil } ?? 0
+        return askState.items[index].payload
     }
 
     /// Deliver answers to a Codex app-server question (no-op for hook questions).

@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 
 @MainActor
 final class AppStateQuestionFlowTests: XCTestCase {
@@ -121,6 +121,56 @@ final class AppStateQuestionFlowTests: XCTestCase {
         let responseData = await responseTask.value
         let behavior = try extractPermissionBehavior(from: responseData)
         XCTAssertEqual(behavior, "deny")
+        XCTAssertEqual(appState.questionQueue.count, 0)
+    }
+
+    func testRemoteHostDisconnectDrainsOnlyThatHostsAskUserQuestions() async throws {
+        let appState = AppState()
+
+        let eventA = try makeAskUserQuestionEvent(
+            sessionId: "session-a",
+            questions: [
+                question(header: "工作模式", text: "继续 host A 吗？", options: ["继续", "停止"]),
+            ],
+            remoteHostID: "host-a"
+        )
+        let eventB = try makeAskUserQuestionEvent(
+            sessionId: "session-b",
+            questions: [
+                question(header: "工作模式", text: "继续 host B 吗？", options: ["继续", "停止"]),
+            ],
+            remoteHostID: "host-b"
+        )
+
+        let responseTaskA = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handleAskUserQuestion(eventA, continuation: continuation)
+            }
+        }
+        let responseTaskB = Task<Data, Never> {
+            await withCheckedContinuation { continuation in
+                appState.handleAskUserQuestion(eventB, continuation: continuation)
+            }
+        }
+
+        await Task.yield()
+
+        XCTAssertEqual(appState.questionQueue.count, 2)
+        XCTAssertEqual(appState.sessions[eventA.sessionId ?? ""]?.remoteHostId, "host-a")
+        XCTAssertEqual(appState.sessions[eventB.sessionId ?? ""]?.remoteHostId, "host-b")
+
+        appState.removeRemoteSessions(hostId: "host-a")
+
+        let responseA = await responseTaskA.value
+        XCTAssertEqual(try extractPermissionBehavior(from: responseA), "deny")
+        XCTAssertEqual(appState.questionQueue.count, 1)
+        XCTAssertNil(appState.sessions[eventA.sessionId ?? ""])
+        XCTAssertEqual(appState.sessions[eventB.sessionId ?? ""]?.status, .waitingQuestion)
+        XCTAssertEqual(appState.surface, .questionCard(sessionId: eventB.sessionId ?? ""))
+
+        appState.removeRemoteSessions(hostId: "host-b")
+        let responseB = await responseTaskB.value
+        XCTAssertEqual(try extractPermissionBehavior(from: responseB), "deny")
         XCTAssertEqual(appState.questionQueue.count, 0)
     }
 
@@ -387,8 +437,12 @@ final class AppStateQuestionFlowTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeAskUserQuestionEvent(sessionId: String, questions: [[String: Any]]) throws -> HookEvent {
-        let payload: [String: Any] = [
+    private func makeAskUserQuestionEvent(
+        sessionId: String,
+        questions: [[String: Any]],
+        remoteHostID: String? = nil
+    ) throws -> HookEvent {
+        var payload: [String: Any] = [
             "hook_event_name": "PermissionRequest",
             "session_id": sessionId,
             "tool_name": "AskUserQuestion",
@@ -396,6 +450,10 @@ final class AppStateQuestionFlowTests: XCTestCase {
                 "questions": questions
             ]
         ]
+        if let remoteHostID {
+            payload["_remote_host_id"] = remoteHostID
+            payload["_remote_host_name"] = remoteHostID
+        }
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard let event = HookEvent(from: data) else {
             XCTFail("Failed to parse HookEvent")

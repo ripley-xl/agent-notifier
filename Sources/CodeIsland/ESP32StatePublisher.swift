@@ -1,6 +1,6 @@
 import Foundation
 import os
-import CodeIslandCore
+import AgentNotifierCore
 
 /// Drives the Buddy bridge: pushes the *currently displayed* mascot/status
 /// both on every AppState mutation (via `notifyDirty()`) and on a fixed

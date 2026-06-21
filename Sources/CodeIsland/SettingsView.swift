@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
-import CodeIslandCore
+import AgentNotifierCore
 
 // MARK: - Navigation Model
 
@@ -57,7 +57,7 @@ private struct SidebarGroup: Hashable {
 
 private let sidebarGroups: [SidebarGroup] = [
     SidebarGroup(title: nil, pages: [.general, .behavior, .appearance, .mascots, .sound, .shortcuts]),
-    SidebarGroup(title: "CodeIsland", pages: [.remote, .hooks, .buddy, .about]),
+    SidebarGroup(title: "Agent Notifier", pages: [.remote, .hooks, .buddy, .about]),
 ]
 
 // MARK: - Main View
@@ -116,8 +116,11 @@ private struct RemoteHostsPage: View {
     @State private var user = ""
     @State private var port = ""
     @State private var identityFile = ""
+    @State private var extraSSHOptions = ""
     @State private var authSocket = ""
     @State private var autoConnect = false
+    @State private var remoteInputMessage = ""
+    @State private var remoteInputIsError = false
 
     var body: some View {
         Form {
@@ -134,39 +137,36 @@ private struct RemoteHostsPage: View {
 
             Section(l10n["add_remote_host"]) {
                 TextField(l10n["remote_name"], text: $name)
-                TextField(l10n["remote_host"], text: $host)
+                TextField(l10n["remote_host"], text: $host,
+                          prompt: Text(l10n["remote_host_placeholder"]))
                 TextField(l10n["remote_user"], text: $user)
                 TextField(l10n["remote_port"], text: $port)
                 TextField(l10n["remote_identity"], text: $identityFile)
+                TextField(l10n["remote_extra_ssh_options"], text: $extraSSHOptions,
+                          prompt: Text(l10n["remote_extra_ssh_options_placeholder"]))
                 TextField(l10n["remote_auth_socket"], text: $authSocket,
                           prompt: Text(l10n["remote_auth_socket_placeholder"]))
                 Toggle(l10n["remote_auto_connect"], isOn: $autoConnect)
 
-                Button(l10n["remote_add_button"]) {
-                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmedName.isEmpty, !trimmedHost.isEmpty else { return }
+                HStack(spacing: 8) {
+                    Button(l10n["remote_add_button"]) {
+                        addRemoteHost()
+                    }
+                    .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    remoteManager.addHost(RemoteHost(
-                        name: trimmedName,
-                        host: trimmedHost,
-                        user: user.trimmingCharacters(in: .whitespacesAndNewlines),
-                        port: Int(port.trimmingCharacters(in: .whitespacesAndNewlines)),
-                        identityFile: identityFile.trimmingCharacters(in: .whitespacesAndNewlines),
-                        autoConnect: autoConnect,
-                        authSocket: authSocket.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ))
-
-                    name = ""
-                    host = ""
-                    user = ""
-                    port = ""
-                    identityFile = ""
-                    authSocket = ""
-                    autoConnect = false
+                    Button {
+                        importSSHConfig()
+                    } label: {
+                        Label(l10n["remote_import_ssh_config"], systemImage: "square.and.arrow.down")
+                    }
                 }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.bordered)
+
+                if !remoteInputMessage.isEmpty {
+                    Text(remoteInputMessage)
+                        .font(.caption)
+                        .foregroundColor(remoteInputIsError ? .red : .secondary)
+                }
             }
 
             Section {
@@ -177,15 +177,114 @@ private struct RemoteHostsPage: View {
         }
         .formStyle(.grouped)
     }
+
+    private func addRemoteHost() {
+        remoteInputMessage = ""
+        remoteInputIsError = false
+
+        guard let draft = RemoteSSHInputParser.parse(host) else {
+            showRemoteInputMessage(l10n["remote_input_invalid"], isError: true)
+            return
+        }
+        guard let extraArgs = RemoteSSHInputParser.shellWords(extraSSHOptions) else {
+            showRemoteInputMessage(l10n["remote_options_invalid"], isError: true)
+            return
+        }
+
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitPort: Int?
+        if trimmedPort.isEmpty {
+            explicitPort = nil
+        } else if let parsedPort = Int(trimmedPort) {
+            explicitPort = parsedPort
+        } else {
+            showRemoteInputMessage(l10n["remote_port_invalid"], isError: true)
+            return
+        }
+
+        remoteManager.addHost(draft.remoteHost(
+            name: name,
+            user: user,
+            port: explicitPort,
+            identityFile: identityFile,
+            extraSSHArguments: extraArgs,
+            autoConnect: autoConnect,
+            authSocket: authSocket.trimmingCharacters(in: .whitespacesAndNewlines)
+        ))
+
+        name = ""
+        host = ""
+        user = ""
+        port = ""
+        identityFile = ""
+        extraSSHOptions = ""
+        authSocket = ""
+        autoConnect = false
+    }
+
+    private func importSSHConfig() {
+        let configURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ssh/config")
+        guard let contents = try? String(contentsOf: configURL, encoding: .utf8) else {
+            showRemoteInputMessage(l10n["remote_import_failed"], isError: true)
+            return
+        }
+
+        let parsed = RemoteSSHConfigParser.parseWithMetadata(contents)
+        let existing = Set(remoteManager.hosts.map(remoteDuplicateKey))
+        let candidates = parsed.drafts
+            .map { $0.remoteHost() }
+            .filter { !existing.contains(remoteDuplicateKey($0)) }
+
+        guard !candidates.isEmpty else {
+            if parsed.skippedGitOnlyAliases.isEmpty {
+                showRemoteInputMessage(l10n["remote_import_no_hosts"], isError: false)
+            } else {
+                let format = l10n["remote_import_no_hosts_skipped_git"]
+                showRemoteInputMessage(String(format: format, parsed.skippedGitOnlyAliases.count), isError: false)
+            }
+            return
+        }
+
+        for host in candidates {
+            remoteManager.addHost(host)
+        }
+        let format = parsed.skippedGitOnlyAliases.isEmpty
+            ? l10n["remote_imported_hosts"]
+            : l10n["remote_imported_hosts_skipped_git"]
+        let message = parsed.skippedGitOnlyAliases.isEmpty
+            ? String(format: format, candidates.count)
+            : String(format: format, candidates.count, parsed.skippedGitOnlyAliases.count)
+        showRemoteInputMessage(message, isError: false)
+    }
+
+    private func remoteDuplicateKey(_ host: RemoteHost) -> String {
+        "\(host.user)\u{1f}\(host.host)\u{1f}\(host.port.map(String.init) ?? "")"
+    }
+
+    private func showRemoteInputMessage(_ message: String, isError: Bool) {
+        remoteInputMessage = message
+        remoteInputIsError = isError
+    }
 }
 
 private struct RemoteHostRow: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var remoteManager = RemoteManager.shared
+    @State private var diagnosticsCopied = false
+    @State private var showingEditor = false
     let host: RemoteHost
 
     private var status: SSHForwarder.Status {
         remoteManager.connectionStatus[host.id] ?? .disconnected
+    }
+
+    private var transportMode: RemoteTransportMode {
+        remoteManager.transportMode[host.id] ?? .disconnected
+    }
+
+    private var healthStatus: RemoteHealthStatus {
+        remoteManager.healthStatus[host.id] ?? .unknown
     }
 
     private var statusText: String {
@@ -198,6 +297,94 @@ private struct RemoteHostRow: View {
             return l10n["remote_disconnected"]
         case .failed(let message):
             return message
+        }
+    }
+
+    private var transportText: String {
+        switch transportMode {
+        case .liveUnixSocket:
+            return l10n["remote_transport_unix"]
+        case .liveTCPFallback:
+            return l10n["remote_transport_tcp"]
+        case .spool:
+            return l10n["remote_transport_spool"]
+        case .failed:
+            return l10n["remote_transport_failed"]
+        case .connecting:
+            return l10n["remote_connecting"]
+        case .disconnected:
+            return l10n["remote_disconnected"]
+        }
+    }
+
+    private var transportIcon: String {
+        switch transportMode {
+        case .liveUnixSocket:
+            return "point.3.connected.trianglepath.dotted"
+        case .liveTCPFallback:
+            return "arrow.triangle.branch"
+        case .spool:
+            return "tray.full"
+        case .failed:
+            return "exclamationmark.triangle"
+        case .connecting:
+            return "arrow.triangle.2.circlepath"
+        case .disconnected:
+            return "xmark.circle"
+        }
+    }
+
+    private var transportColor: Color {
+        switch transportMode {
+        case .liveUnixSocket:
+            return .green
+        case .liveTCPFallback:
+            return .blue
+        case .spool:
+            return .orange
+        case .failed:
+            return .red
+        case .connecting:
+            return .secondary
+        case .disconnected:
+            return .secondary
+        }
+    }
+
+    private var healthText: String {
+        switch healthStatus {
+        case .healthy:
+            return l10n["remote_health_verified"]
+        case .probing:
+            return l10n["remote_health_probing"]
+        case .failed:
+            return l10n["remote_health_failed"]
+        case .unknown:
+            return l10n["remote_health_unknown"]
+        }
+    }
+
+    private var healthIcon: String {
+        switch healthStatus {
+        case .healthy:
+            return "checkmark.shield"
+        case .probing:
+            return "arrow.triangle.2.circlepath"
+        case .failed:
+            return "shield.slash"
+        case .unknown:
+            return "questionmark.circle"
+        }
+    }
+
+    private var healthColor: Color {
+        switch healthStatus {
+        case .healthy:
+            return .green
+        case .probing, .unknown:
+            return .secondary
+        case .failed:
+            return .red
         }
     }
 
@@ -221,6 +408,14 @@ private struct RemoteHostRow: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
+            HStack(spacing: 12) {
+                Label(transportText, systemImage: transportIcon)
+                    .foregroundStyle(transportColor)
+                Label(healthText, systemImage: healthIcon)
+                    .foregroundStyle(healthColor)
+            }
+            .font(.system(size: 11, weight: .medium))
+
             if let message = remoteManager.lastMessage[host.id], !message.isEmpty {
                 Text(message)
                     .font(.system(size: 11))
@@ -228,31 +423,202 @@ private struct RemoteHostRow: View {
                     .lineLimit(2)
             }
 
-            HStack(spacing: 8) {
-                switch status {
-                case .connected, .connecting:
-                    Button(l10n["remote_disconnect"]) {
-                        remoteManager.disconnect(id: host.id)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    switch status {
+                    case .connected, .connecting:
+                        Button(l10n["remote_disconnect"]) {
+                            remoteManager.disconnect(id: host.id)
+                        }
+                    default:
+                        Button(l10n["remote_connect"]) {
+                            remoteManager.connect(id: host.id)
+                        }
                     }
-                default:
-                    Button(l10n["remote_connect"]) {
-                        remoteManager.connect(id: host.id)
+
+                    Button(l10n["reinstall"]) {
+                        remoteManager.reconnect(id: host.id)
+                    }
+
+                    Button {
+                        showingEditor = true
+                    } label: {
+                        Label(l10n["remote_edit"], systemImage: "pencil")
                     }
                 }
 
-                Button(l10n["reinstall"]) {
-                    remoteManager.reconnect(id: host.id)
-                }
+                HStack(spacing: 8) {
+                    Button {
+                        copyDiagnostics()
+                    } label: {
+                        Label(
+                            diagnosticsCopied ? l10n["remote_diagnostics_copied"] : l10n["remote_copy_diagnostics"],
+                            systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .help(l10n["remote_copy_diagnostics_tooltip"])
 
-                Button(role: .destructive) {
-                    remoteManager.removeHost(id: host.id)
-                } label: {
-                    Text(l10n["remote_remove"])
+                    Button(role: .destructive) {
+                        remoteManager.removeHost(id: host.id)
+                    } label: {
+                        Text(l10n["remote_remove"])
+                    }
                 }
             }
             .buttonStyle(.bordered)
         }
         .padding(.vertical, 4)
+        .sheet(isPresented: $showingEditor) {
+            RemoteHostEditorSheet(host: host) { updatedHost in
+                remoteManager.updateHost(updatedHost)
+            }
+        }
+    }
+
+    private func copyDiagnostics() {
+        let report = remoteManager.diagnosticsReport(for: host.id)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        diagnosticsCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            diagnosticsCopied = false
+        }
+    }
+}
+
+private struct RemoteHostEditorSheet: View {
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let originalHost: RemoteHost
+    let onSave: (RemoteHost) -> Void
+
+    @State private var name: String
+    @State private var hostInput: String
+    @State private var user: String
+    @State private var port: String
+    @State private var identityFile: String
+    @State private var extraSSHOptions: String
+    @State private var authSocket: String
+    @State private var autoConnect: Bool
+    @State private var message = ""
+    @State private var messageIsError = false
+
+    init(host: RemoteHost, onSave: @escaping (RemoteHost) -> Void) {
+        self.originalHost = host
+        self.onSave = onSave
+        _name = State(initialValue: host.name)
+        _hostInput = State(initialValue: host.host)
+        _user = State(initialValue: host.user)
+        _port = State(initialValue: host.port.map(String.init) ?? "")
+        _identityFile = State(initialValue: host.identityFile)
+        _extraSSHOptions = State(initialValue: Self.shellJoined(host.extraSSHArguments))
+        _authSocket = State(initialValue: host.authSocket)
+        _autoConnect = State(initialValue: host.autoConnect)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(l10n["remote_edit_title"])
+                    .font(.headline)
+                Spacer()
+            }
+            .padding([.horizontal, .top], 20)
+            .padding(.bottom, 8)
+
+            Form {
+                TextField(l10n["remote_name"], text: $name)
+                TextField(l10n["remote_host"], text: $hostInput,
+                          prompt: Text(l10n["remote_host_placeholder"]))
+                TextField(l10n["remote_user"], text: $user)
+                TextField(l10n["remote_port"], text: $port)
+                TextField(l10n["remote_identity"], text: $identityFile)
+                TextField(l10n["remote_extra_ssh_options"], text: $extraSSHOptions,
+                          prompt: Text(l10n["remote_extra_ssh_options_placeholder"]))
+                TextField(l10n["remote_auth_socket"], text: $authSocket,
+                          prompt: Text(l10n["remote_auth_socket_placeholder"]))
+                Toggle(l10n["remote_auto_connect"], isOn: $autoConnect)
+
+                if !message.isEmpty {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(messageIsError ? .red : .secondary)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button(l10n["remote_cancel"]) {
+                    dismiss()
+                }
+                Button(l10n["remote_save"]) {
+                    save()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(20)
+        }
+        .frame(width: 520)
+        .frame(minHeight: 440)
+    }
+
+    private func save() {
+        message = ""
+        messageIsError = false
+
+        guard let draft = RemoteSSHInputParser.parse(hostInput) else {
+            showMessage(l10n["remote_input_invalid"], isError: true)
+            return
+        }
+        guard let extraArgs = RemoteSSHInputParser.shellWords(extraSSHOptions) else {
+            showMessage(l10n["remote_options_invalid"], isError: true)
+            return
+        }
+
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitPort: Int?
+        if trimmedPort.isEmpty {
+            explicitPort = nil
+        } else if let parsedPort = Int(trimmedPort) {
+            explicitPort = parsedPort
+        } else {
+            showMessage(l10n["remote_port_invalid"], isError: true)
+            return
+        }
+
+        var updated = draft.remoteHost(
+            name: name,
+            user: user,
+            port: explicitPort,
+            identityFile: identityFile,
+            extraSSHArguments: extraArgs,
+            autoConnect: autoConnect,
+            authSocket: authSocket.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        updated.id = originalHost.id
+        onSave(updated)
+        dismiss()
+    }
+
+    private func showMessage(_ text: String, isError: Bool) {
+        message = text
+        messageIsError = isError
+    }
+
+    private static func shellJoined(_ arguments: [String]) -> String {
+        arguments.map(shellQuoted).joined(separator: " ")
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        guard !value.isEmpty else { return "''" }
+        let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-")
+        if value.unicodeScalars.allSatisfy({ safe.contains($0) }) {
+            return value
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
 
@@ -1616,7 +1982,7 @@ private struct AboutPage: View {
                 AppLogoView(size: 100)
 
                 VStack(spacing: 6) {
-                    Text("CodeIsland")
+                    Text("Agent Notifier")
                         .font(.system(size: 26, weight: .bold))
                     Text("Version \(AppVersion.current)")
                         .font(.system(size: 13))
@@ -1633,8 +1999,8 @@ private struct AboutPage: View {
                 }
 
                 HStack(spacing: 12) {
-                    aboutLink("GitHub", icon: "chevron.left.forwardslash.chevron.right", url: "https://github.com/wxtsky/CodeIsland")
-                    aboutLink("Issues", icon: "ladybug", url: "https://github.com/wxtsky/CodeIsland/issues")
+                    aboutLink("GitHub", icon: "chevron.left.forwardslash.chevron.right", url: "https://github.com/ripley-xl/agent-notifier")
+                    aboutLink("Issues", icon: "ladybug", url: "https://github.com/ripley-xl/agent-notifier/issues")
                 }
 
                 // In-app update section

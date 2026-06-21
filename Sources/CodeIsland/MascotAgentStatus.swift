@@ -1,3 +1,3 @@
-import CodeIslandCore
+import AgentNotifierCore
 
 typealias MascotAgentStatus = AgentStatus

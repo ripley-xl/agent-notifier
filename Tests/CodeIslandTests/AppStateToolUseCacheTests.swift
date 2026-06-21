@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-import CodeIslandCore
+@testable import AgentNotifier
+import AgentNotifierCore
 
 @MainActor
 final class AppStateToolUseCacheTests: XCTestCase {

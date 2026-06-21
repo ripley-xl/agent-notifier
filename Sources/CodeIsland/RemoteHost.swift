@@ -7,6 +7,7 @@ struct RemoteHost: Identifiable, Codable, Equatable, Sendable {
     var user: String
     var port: Int?
     var identityFile: String
+    var extraSSHArguments: [String]
     var autoConnect: Bool
     /// Optional SSH_AUTH_SOCK path — lets password-manager-backed SSH agents
     /// (1Password, Bitwarden, etc.) sign the handshake when the GUI launch
@@ -20,6 +21,7 @@ struct RemoteHost: Identifiable, Codable, Equatable, Sendable {
         user: String = "",
         port: Int? = nil,
         identityFile: String = "",
+        extraSSHArguments: [String] = [],
         autoConnect: Bool = false,
         authSocket: String = ""
     ) {
@@ -29,6 +31,7 @@ struct RemoteHost: Identifiable, Codable, Equatable, Sendable {
         self.user = user
         self.port = port
         self.identityFile = identityFile
+        self.extraSSHArguments = RemoteSSHArguments.sanitizedExtraArguments(extraSSHArguments)
         self.autoConnect = autoConnect
         self.authSocket = authSocket
     }
@@ -42,6 +45,9 @@ struct RemoteHost: Identifiable, Codable, Equatable, Sendable {
         self.user = try c.decode(String.self, forKey: .user)
         self.port = try c.decodeIfPresent(Int.self, forKey: .port)
         self.identityFile = try c.decode(String.self, forKey: .identityFile)
+        self.extraSSHArguments = RemoteSSHArguments.sanitizedExtraArguments(
+            try c.decodeIfPresent([String].self, forKey: .extraSSHArguments) ?? []
+        )
         self.autoConnect = try c.decode(Bool.self, forKey: .autoConnect)
         self.authSocket = try c.decodeIfPresent(String.self, forKey: .authSocket) ?? ""
     }
@@ -54,15 +60,32 @@ struct RemoteHost: Identifiable, Codable, Equatable, Sendable {
         return "\(trimmedUser)@\(host.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
-    /// Legacy shared fallback socket path. The live per-user path is resolved at
-    /// connect time via `RemoteInstaller.prepareRemoteSocketPath` (#193); this value
-    /// is only used when probing the remote UID fails.
-    var remoteSocketPath: String { "/tmp/codeisland.sock" }
+    var remoteRuntimeIdentifier: String {
+        Self.runtimeIdentifier(from: id)
+    }
+
+    /// Safe non-shared fallback for generated install scripts. Live SSH
+    /// connections use `RemoteInstaller.prepareRemoteSocketPath`, which adds the
+    /// remote UID and verifies directory ownership/mode before opening a tunnel.
+    var remoteSocketPath: String { "/tmp/agent-notifier-\(remoteRuntimeIdentifier)/events.sock" }
 
     var displayAddress: String {
         if let port {
             return "\(sshTarget):\(port)"
         }
         return sshTarget
+    }
+
+    static func runtimeIdentifier(from value: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let replaced = String(value.unicodeScalars.map { scalar -> Character in
+            allowed.contains(scalar) ? Character(scalar) : "-"
+        })
+        let collapsed = replaced
+            .replacingOccurrences(of: "-+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_."))
+        let limited = String(collapsed.prefix(48))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_."))
+        return limited.isEmpty ? "host" : limited
     }
 }

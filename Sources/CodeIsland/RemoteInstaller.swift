@@ -1,11 +1,18 @@
 import Foundation
+import Darwin
 
 struct RemoteInstallResult: Sendable {
     let ok: Bool
     let message: String
 }
 
-private struct RemoteCommandResult: Sendable {
+struct RemoteSocketPreparation: Sendable {
+    let ok: Bool
+    let socketPath: String?
+    let message: String
+}
+
+struct RemoteCommandResult: Sendable {
     let stdout: String
     let stderr: String
     let exitCode: Int32
@@ -13,11 +20,24 @@ private struct RemoteCommandResult: Sendable {
     var ok: Bool { exitCode == 0 }
 }
 
-enum RemoteInstaller {
-    private static let remoteHookVersion = "0.1.2"
-    private static let remoteOpencodePluginVersion = "v2"
+struct RemoteHealthProbeResult: Sendable, Equatable {
+    let ok: Bool
+    let message: String
+    let hostID: String?
+}
 
-    static func installAll(host: RemoteHost, remoteSocketPath: String) async -> RemoteInstallResult {
+enum RemoteInstaller {
+    private static let remoteHookVersion = "0.1.5"
+    private static let remoteOpencodePluginVersion = "v4"
+    private static let remoteHookCommand = "~/.agent-notifier/agent-notifier-remote-hook.py"
+    private static let smokeControlSocketEnv = "AGENT_NOTIFIER_SMOKE_CONTROL_SOCKET"
+    private static let smokeRemoteHomeOverrideEnv = "AGENT_NOTIFIER_REMOTE_HOME_OVERRIDE"
+
+    static func installAll(host: RemoteHost, remoteSocketPath: String, remoteSecret: String) async -> RemoteInstallResult {
+        await installAll(host: host, remoteEndpoint: .unixSocket(path: remoteSocketPath), remoteSecret: remoteSecret)
+    }
+
+    static func installAll(host: RemoteHost, remoteEndpoint: RemoteHookEndpoint, remoteSecret: String) async -> RemoteInstallResult {
         guard let source = remoteHookSource() else {
             return RemoteInstallResult(ok: false, message: "Missing remote hook resource")
         }
@@ -30,12 +50,12 @@ enum RemoteInstaller {
             return RemoteInstallResult(ok: false, message: "Upload failed: \(upload.stderrSummary)")
         }
 
-        let uploadOpencode = await uploadRemoteOpencodePlugin(source: opencodePlugin, host: host, remoteSocketPath: remoteSocketPath)
+        let uploadOpencode = await uploadRemoteOpencodePlugin(source: opencodePlugin, host: host, remoteEndpoint: remoteEndpoint)
         guard uploadOpencode.ok else {
             return RemoteInstallResult(ok: false, message: "OpenCode plugin upload failed: \(uploadOpencode.stderrSummary)")
         }
 
-        let configure = await configureRemoteHooks(host: host, remoteSocketPath: remoteSocketPath)
+        let configure = await configureRemoteHooks(host: host, remoteEndpoint: remoteEndpoint, remoteSecret: remoteSecret)
         guard configure.ok else {
             return RemoteInstallResult(ok: false, message: "Install failed: \(configure.stderrSummary)")
         }
@@ -44,23 +64,114 @@ enum RemoteInstaller {
         return RemoteInstallResult(ok: true, message: summary)
     }
 
-    /// Probe the remote user's UID and return a per-user socket path so that multiple
-    /// OS users on a shared host don't collide on a single `/tmp/codeisland.sock` (#193).
-    /// Falls back to the legacy shared path when the probe fails (older / restricted host).
-    static func prepareRemoteSocketPath(host: RemoteHost) async -> String {
-        // `id -u` is a bare external command, so it returns the remote uid identically
-        // under any login shell (bash / zsh / fish / csh). A fancier `$(...)` pipeline
-        // would break under non-POSIX login shells like fish and silently fall back.
-        let probe = await runSSH(host: host, command: "id -u", timeout: 8)
-        let uid = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if probe.ok, !uid.isEmpty, uid.allSatisfy({ $0.isNumber }) {
-            return "/tmp/codeisland-\(uid).sock"
+    static func runHealthProbe(host: RemoteHost, remoteEndpoint: RemoteHookEndpoint) async -> RemoteHealthProbeResult {
+        let result = await runSSH(
+            host: host,
+            command: remoteHealthProbeCommand(host: host, remoteEndpoint: remoteEndpoint),
+            timeout: 10
+        )
+        guard result.ok else {
+            let summary = result.stderrSummary.isEmpty ? result.stdoutSummary : result.stderrSummary
+            let message = summary.isEmpty ? "health probe failed" : summary
+            return RemoteHealthProbeResult(ok: false, message: message, hostID: nil)
         }
-        // Probe failed (old / restricted host) — fall back to the legacy shared path.
-        // StreamLocalBindUnlink=yes on the forward already clears any stale socket, so
-        // we avoid a second SSH round-trip here (it would just add latency on a host
-        // that's likely failing to connect anyway).
-        return host.remoteSocketPath
+        return parseHealthProbe(stdout: result.stdout, expectedHostID: host.id)
+    }
+
+    static func remoteHealthProbeCommand(host: RemoteHost, remoteEndpoint: RemoteHookEndpoint) -> String {
+        var env: [String: String] = [
+            "CODEISLAND_REMOTE_HOST_ID": host.id,
+            "CODEISLAND_REMOTE_HOST_NAME": host.name,
+            "CODEISLAND_SOURCE": "agent-notifier",
+            "CODEISLAND_TIMEOUT_SECONDS": "5",
+        ]
+        if let socketPath = remoteEndpoint.socketPath {
+            env["CODEISLAND_SOCKET_PATH"] = socketPath
+        }
+        if let tcpEndpoint = remoteEndpoint.tcpEndpoint {
+            env["CODEISLAND_TCP_ENDPOINT"] = tcpEndpoint
+        }
+        let assignments = env.keys.sorted().map { key in
+            "\(key)=\(shellSingleQuoted(env[key] ?? ""))"
+        }
+        return (assignments + ["python3", remoteHookCommand, "--health"])
+            .joined(separator: " ")
+    }
+
+    static func parseHealthProbe(stdout: String, expectedHostID: String) -> RemoteHealthProbeResult {
+        let lines = stdout
+            .split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let line = lines.last,
+              let data = line.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return RemoteHealthProbeResult(ok: false, message: "health probe returned invalid JSON", hostID: nil)
+        }
+
+        let hostID = raw["host_id"] as? String
+        guard raw["ok"] as? Bool == true else {
+            let error = raw["error"] as? String
+            return RemoteHealthProbeResult(ok: false, message: error ?? "health probe rejected", hostID: hostID)
+        }
+        guard hostID == expectedHostID else {
+            return RemoteHealthProbeResult(ok: false, message: "health probe host mismatch", hostID: hostID)
+        }
+        return RemoteHealthProbeResult(ok: true, message: "signed health probe ok", hostID: hostID)
+    }
+
+    /// Create and validate a private remote runtime directory, then return its
+    /// socket path. This is host-id scoped, UID scoped, and fail-closed: if the
+    /// remote cannot create a 0700 directory owned by the login user, we do not
+    /// start a tunnel against a shared `/tmp` path.
+    static func prepareRemoteSocketPath(host: RemoteHost) async -> RemoteSocketPreparation {
+        let runtimeID = pythonStringLiteral(host.remoteRuntimeIdentifier)
+        let py = """
+import os
+import pathlib
+import stat
+import sys
+
+runtime_id = \(runtimeID)
+uid = os.getuid()
+
+def candidates():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and os.path.isabs(xdg):
+        yield pathlib.Path(xdg) / "agent-notifier" / runtime_id
+    yield pathlib.Path("/tmp") / f"agent-notifier-{uid}-{runtime_id}"
+
+last_error = None
+for directory in candidates():
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+        st = directory.stat()
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != uid:
+            raise RuntimeError(f"owner uid {st.st_uid} != {uid}")
+        if mode & 0o077:
+            raise RuntimeError(f"mode {mode:o} is too open")
+        socket_path = directory / "events.sock"
+        if len(str(socket_path).encode("utf-8")) >= 100:
+            raise RuntimeError("unix socket path is too long")
+        print(socket_path)
+        sys.exit(0)
+    except Exception as exc:
+        last_error = f"{directory}: {exc}"
+
+print(last_error or "no runtime directory candidate", file=sys.stderr)
+sys.exit(1)
+"""
+        let command = "python3 -c \(shellSingleQuoted(py))"
+        let result = await runSSH(host: host, command: command, timeout: 8)
+        let socketPath = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.ok, socketPath.hasSuffix("/events.sock"), socketPath.contains("/agent-notifier-") || socketPath.contains("/agent-notifier/") {
+            return RemoteSocketPreparation(ok: true, socketPath: socketPath, message: socketPath)
+        }
+        let summary = result.stderrSummary
+        let message = summary.isEmpty ? "Remote socket setup failed" : "Remote socket setup failed: \(summary)"
+        return RemoteSocketPreparation(ok: false, socketPath: nil, message: message)
     }
 
     private static func remoteHookSource() -> String? {
@@ -90,53 +201,83 @@ enum RemoteInstaller {
     private static func uploadRemoteHook(source: String, host: RemoteHost) async -> RemoteCommandResult {
         let encoded = Data(source.utf8).base64EncodedString()
         let py = """
-import base64, os, pathlib
+        import base64, os, pathlib
 
-target = pathlib.Path.home() / ".codeisland" / "codeisland-remote-hook.py"
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_bytes(base64.b64decode('''\(encoded)'''))
-os.chmod(target, 0o755)
-print(target)
-"""
+        home = pathlib.Path.home()
+        target = home / ".agent-notifier" / "agent-notifier-remote-hook.py"
+        legacy = home / ".codeisland" / "codeisland-remote-hook.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(base64.b64decode('''\(encoded)'''))
+        os.chmod(target, 0o755)
+        legacy.write_text(
+            "#!/usr/bin/env python3\\n"
+            "import os, runpy\\n"
+            "runpy.run_path(os.path.expanduser('~/.agent-notifier/agent-notifier-remote-hook.py'), run_name='__main__')\\n",
+            encoding="utf-8",
+        )
+        os.chmod(legacy, 0o755)
+        print(target)
+        """
         return await runSSH(host: host, command: "python3 - <<'PY'\n\(py)\nPY", timeout: 25)
     }
 
-    private static func uploadRemoteOpencodePlugin(source: String, host: RemoteHost, remoteSocketPath: String) async -> RemoteCommandResult {
-        let configuredSource = remoteOpencodePluginForInstall(source: source, host: host, remoteSocketPath: remoteSocketPath)
+    private static func uploadRemoteOpencodePlugin(source: String, host: RemoteHost, remoteEndpoint: RemoteHookEndpoint) async -> RemoteCommandResult {
+        let configuredSource = remoteOpencodePluginForInstall(
+            source: source,
+            host: host,
+            remoteEndpoint: remoteEndpoint
+        )
         let encoded = Data(configuredSource.utf8).base64EncodedString()
         let py = """
-import base64, os, pathlib
+        import base64, os, pathlib
 
-target = pathlib.Path.home() / ".codeisland" / "codeisland-opencode-remote.js"
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_bytes(base64.b64decode('''\(encoded)'''))
-os.chmod(target, 0o644)
-print(target)
-"""
+        home = pathlib.Path.home()
+        target = home / ".agent-notifier" / "agent-notifier-opencode-remote.js"
+        legacy = home / ".codeisland" / "codeisland-opencode-remote.js"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        payload = base64.b64decode('''\(encoded)''')
+        target.write_bytes(payload)
+        legacy.write_bytes(payload)
+        os.chmod(target, 0o644)
+        os.chmod(legacy, 0o644)
+        print(target)
+        """
         return await runSSH(host: host, command: "python3 - <<'PY'\n\(py)\nPY", timeout: 25)
     }
 
-    private static func configureRemoteHooks(host: RemoteHost, remoteSocketPath: String) async -> RemoteCommandResult {
-        let py = configureRemoteHooksScript(host: host, remoteSocketPath: remoteSocketPath)
-        // Run via the remote user's login shell so ~/.zprofile / ~/.bash_profile etc. are
-        // sourced — that's how $CODEX_HOME (and similar) reach a non-interactive ssh session.
-        // base64 keeps the script intact regardless of shell quoting.
+    private static func configureRemoteHooks(host: RemoteHost, remoteEndpoint: RemoteHookEndpoint, remoteSecret: String) async -> RemoteCommandResult {
+        let py = configureRemoteHooksScript(host: host, remoteEndpoint: remoteEndpoint, remoteSecret: remoteSecret)
         let encoded = Data(py.utf8).base64EncodedString()
-        let inner = "echo '\(encoded)' | base64 -d | python3"
-        let command = "\"${SHELL:-/bin/bash}\" -lc \"\(inner)\""
+        let command = remotePythonScriptCommand(encodedScript: encoded)
         return await runSSH(host: host, command: command, timeout: 30)
+    }
+
+    static func remotePythonScriptCommand(encodedScript: String) -> String {
+        // Run via the remote user's login shell so ~/.zprofile / ~/.bash_profile etc. are
+        // sourced. Python handles base64 decoding so Linux/macOS coreutils flags do not matter.
+        let loader = #"import base64; exec(base64.b64decode("\#(encodedScript)").decode("utf-8"))"#
+        let inner = "python3 -c \(shellSingleQuoted(loader))"
+        return "\"${SHELL:-/bin/bash}\" -lc \(shellSingleQuoted(inner))"
     }
 
     static func configureRemoteHooksScript(
         host: RemoteHost,
         remoteSocketPath: String? = nil,
+        remoteEndpoint: RemoteHookEndpoint? = nil,
+        remoteSecret: String? = nil,
         customCLIs: [CLIConfig] = ConfigInstaller.customCLIs()
     ) -> String {
         let hostId = pythonStringLiteral(host.id)
         let hostName = pythonStringLiteral(host.name)
         let version = pythonStringLiteral(remoteHookVersion)
         let opencodePluginVersion = pythonStringLiteral(remoteOpencodePluginVersion)
-        let socketPath = pythonStringLiteral(remoteSocketPath ?? host.remoteSocketPath)
+        let resolvedEndpoint = remoteEndpoint ?? .unixSocket(path: remoteSocketPath ?? host.remoteSocketPath)
+        let socketPath = pythonStringLiteral(resolvedEndpoint.socketPath ?? "")
+        let tcpEndpoint = pythonStringLiteral(resolvedEndpoint.tcpEndpoint ?? "")
+        let secret = pythonStringLiteral(remoteSecret ?? "")
+        let runtimeID = pythonStringLiteral(host.remoteRuntimeIdentifier)
         let customCLIsLiteral = remoteCustomCLIsLiteral(customCLIs)
         return """
 import json
@@ -144,14 +285,18 @@ import pathlib
 import shutil
 import os
 import re
+import shlex
 
 home = pathlib.Path.home()
-hook_path = home / ".codeisland" / "codeisland-remote-hook.py"
+hook_path = home / ".agent-notifier" / "agent-notifier-remote-hook.py"
 host_id = \(hostId)
 host_name = \(hostName)
 version = \(version)
 opencode_plugin_version = \(opencodePluginVersion)
 socket_path = \(socketPath)
+tcp_endpoint = \(tcpEndpoint)
+remote_secret = \(secret)
+runtime_id = \(runtimeID)
 custom_clis = \(customCLIsLiteral)
 
 def _codex_home():
@@ -229,8 +374,30 @@ def write_text_atomic(path, text):
 def write_opencode_config(path, data):
     write_json(path, data)
 
+def install_auth():
+    if not remote_secret:
+        return "Auth skipped"
+    auth_dir = home / ".agent-notifier" / "hosts" / runtime_id
+    auth_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(auth_dir, 0o700)
+    auth_path = auth_dir / "auth.json"
+    body = json.dumps({"version": 1, "host_id": host_id, "secret": remote_secret}, indent=2, sort_keys=True) + "\\n"
+    write_text_atomic(auth_path, body)
+    os.chmod(auth_path, 0o600)
+    return "Auth ok"
+
 def command_for(source):
-    return f"CODEISLAND_SOCKET_PATH={socket_path} CODEISLAND_REMOTE_HOST_ID={json.dumps(host_id)} CODEISLAND_REMOTE_HOST_NAME={json.dumps(host_name)} CODEISLAND_SOURCE={source} python3 ~/.codeisland/codeisland-remote-hook.py"
+    env = {
+        "CODEISLAND_REMOTE_HOST_ID": host_id,
+        "CODEISLAND_REMOTE_HOST_NAME": host_name,
+        "CODEISLAND_SOURCE": source,
+    }
+    if socket_path:
+        env["CODEISLAND_SOCKET_PATH"] = socket_path
+    if tcp_endpoint:
+        env["CODEISLAND_TCP_ENDPOINT"] = tcp_endpoint
+    assignments = [f"{key}={shlex.quote(str(value))}" for key, value in env.items()]
+    return " ".join(assignments + ["python3", "~/.agent-notifier/agent-notifier-remote-hook.py"])
 
 def remove_our_hooks(hooks):
     for event in list(hooks.keys()):
@@ -249,7 +416,7 @@ def remove_our_hooks(hooks):
                 commands.append(entry["command"])
             if isinstance(entry.get("bash"), str):
                 commands.append(entry["bash"])
-            if any("codeisland-remote-hook.py" in c for c in commands):
+            if any(("agent-notifier-remote-hook.py" in c or "codeisland-remote-hook.py" in c) for c in commands):
                 continue
             next_entries.append(entry)
         if next_entries:
@@ -831,7 +998,7 @@ def install_opencode():
     if not opencode_root.exists() and shutil.which("opencode") is None:
         return "OpenCode skipped"
 
-    plugin_path = home / ".codeisland" / "codeisland-opencode-remote.js"
+    plugin_path = home / ".agent-notifier" / "agent-notifier-opencode-remote.js"
     if not plugin_path.exists():
         return "OpenCode plugin missing"
 
@@ -848,7 +1015,7 @@ def install_opencode():
         plugins = []
     plugins = [
         p for p in plugins
-        if not (isinstance(p, str) and ("vibe-island" in p or "codeisland" in p))
+        if not (isinstance(p, str) and ("vibe-island" in p or "codeisland" in p or "agent-notifier" in p))
     ]
     plugins.append(plugin_ref)
     data["plugin"] = plugins
@@ -859,7 +1026,7 @@ def install_opencode():
     if legacy_path.exists():
         legacy = ensure_jsonc_object(legacy_path)
         if isinstance(legacy, dict) and isinstance(legacy.get("plugin"), list):
-            cleaned = [p for p in legacy["plugin"] if not (isinstance(p, str) and ("vibe-island" in p or "codeisland" in p))]
+            cleaned = [p for p in legacy["plugin"] if not (isinstance(p, str) and ("vibe-island" in p or "codeisland" in p or "agent-notifier" in p))]
             if cleaned != legacy["plugin"]:
                 if cleaned:
                     legacy["plugin"] = cleaned
@@ -896,57 +1063,157 @@ def install_custom():
         results.append(cli["name"] + " ok")
     return results
 
-parts = [install_claude(), install_hermes(), install_codex(), install_codebuddy(), install_traecli(), install_opencode()] + install_custom()
+parts = [install_auth(), install_claude(), install_hermes(), install_codex(), install_codebuddy(), install_traecli(), install_opencode()] + install_custom()
 print(" · ".join(parts))
 """
     }
 
-    private static func runSSH(host: RemoteHost, command: String, timeout: TimeInterval) async -> RemoteCommandResult {
+    static func runSSH(
+        host: RemoteHost,
+        command: String,
+        timeout: TimeInterval,
+        stdinData: Data? = nil
+    ) async -> RemoteCommandResult {
         guard !host.sshTarget.isEmpty else {
             return RemoteCommandResult(stdout: "", stderr: "invalid host", exitCode: -1)
         }
         return await withCheckedContinuation { continuation in
+            final class CommandState {
+                private let lock = NSLock()
+                private var didFinish = false
+                private var stdout = Data()
+                private var stderr = Data()
+
+                func appendStdout(_ data: Data) {
+                    lock.lock()
+                    stdout.append(data)
+                    lock.unlock()
+                }
+
+                func appendStderr(_ data: Data) {
+                    lock.lock()
+                    stderr.append(data)
+                    lock.unlock()
+                }
+
+                func finish(
+                    exitCode: Int32,
+                    extraStderr: String = "",
+                    stdoutPipe: Pipe,
+                    stderrPipe: Pipe,
+                    continuation: CheckedContinuation<RemoteCommandResult, Never>
+                ) {
+                    lock.lock()
+                    guard !didFinish else {
+                        lock.unlock()
+                        return
+                    }
+                    didFinish = true
+                    let outData = stdout
+                    var errData = stderr
+                    lock.unlock()
+
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+
+                    if !extraStderr.isEmpty {
+                        if !errData.isEmpty {
+                            errData.append(Data("\n".utf8))
+                        }
+                        errData.append(Data(extraStderr.utf8))
+                    }
+
+                    let out = String(data: outData, encoding: .utf8) ?? ""
+                    let err = String(data: errData, encoding: .utf8) ?? ""
+                    continuation.resume(returning: RemoteCommandResult(stdout: out, stderr: err, exitCode: exitCode))
+                }
+            }
+
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            process.arguments = sshArguments(host: host) + [command]
+            process.arguments = sshArguments(host: host) + [commandForRemoteExecution(command)]
 
             let stdout = Pipe()
             let stderr = Pipe()
+            let stdin = stdinData == nil ? nil : Pipe()
+            let state = CommandState()
             process.standardOutput = stdout
             process.standardError = stderr
-            process.standardInput = FileHandle.nullDevice
+            process.standardInput = stdin ?? FileHandle.nullDevice
+
+            stdout.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    state.appendStdout(data)
+                }
+            }
+            stderr.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    state.appendStderr(data)
+                }
+            }
+
+            process.terminationHandler = { proc in
+                state.finish(
+                    exitCode: proc.terminationStatus,
+                    stdoutPipe: stdout,
+                    stderrPipe: stderr,
+                    continuation: continuation
+                )
+            }
 
             do {
                 try process.run()
+                if let stdinData, let stdin {
+                    stdin.fileHandleForWriting.write(stdinData)
+                    try? stdin.fileHandleForWriting.close()
+                }
             } catch {
-                continuation.resume(returning: RemoteCommandResult(stdout: "", stderr: error.localizedDescription, exitCode: -1))
+                state.finish(
+                    exitCode: -1,
+                    extraStderr: error.localizedDescription,
+                    stdoutPipe: stdout,
+                    stderrPipe: stderr,
+                    continuation: continuation
+                )
                 return
             }
 
-            let timeoutTask = Task.detached {
+            Task.detached {
                 let ns = UInt64(timeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: ns)
                 if process.isRunning {
                     process.terminate()
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
-            }
-
-            Task.detached {
-                process.waitUntilExit()
-                timeoutTask.cancel()
-                let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-                let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-                let out = String(data: outData, encoding: .utf8) ?? ""
-                let err = String(data: errData, encoding: .utf8) ?? ""
-                continuation.resume(returning: RemoteCommandResult(stdout: out, stderr: err, exitCode: process.terminationStatus))
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if process.isRunning {
+                    state.finish(
+                        exitCode: -1,
+                        extraStderr: "ssh command timed out after \(Int(timeout))s",
+                        stdoutPipe: stdout,
+                        stderrPipe: stderr,
+                        continuation: continuation
+                    )
+                }
             }
         }
     }
 
-    private static func sshArguments(host: RemoteHost) -> [String] {
+    static func sshArguments(host: RemoteHost) -> [String] {
         var args: [String] = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=8",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2",
         ]
@@ -957,6 +1224,8 @@ print(" · ".join(parts))
         if !trimmedIdentity.isEmpty {
             args += ["-i", trimmedIdentity]
         }
+        args += RemoteSSHArguments.sanitizedExtraArguments(host.extraSSHArguments)
+        args += RemoteSmokeSSHArguments.arguments()
         args.append(host.sshTarget)
         return args
     }
@@ -992,12 +1261,51 @@ print(" · ".join(parts))
         return "\"\(escaped)\""
     }
 
-    static func remoteOpencodePluginForInstall(source: String, host: RemoteHost, remoteSocketPath: String? = nil) -> String {
-        let socketPath = remoteSocketPath ?? host.remoteSocketPath
+    private static func shellSingleQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\"'\"'"))'"
+    }
+
+    static func commandForRemoteExecution(
+        _ command: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        guard let smokeSocket = environment[smokeControlSocketEnv],
+              !smokeSocket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let override = environment[smokeRemoteHomeOverrideEnv]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !override.isEmpty else {
+            return command
+        }
+        let home = override.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let absoluteHook = "/\(home)/.agent-notifier/agent-notifier-remote-hook.py"
+        let rewrittenCommand = command.replacingOccurrences(
+            of: remoteHookCommand,
+            with: shellSingleQuoted(absoluteHook)
+        )
+        return "HOME=\(shellSingleQuoted(override)) \(rewrittenCommand)"
+    }
+
+    static func remoteOpencodePluginForInstall(
+        source: String,
+        host: RemoteHost,
+        remoteSocketPath: String? = nil,
+        remoteEndpoint: RemoteHookEndpoint? = nil
+    ) -> String {
+        let resolvedEndpoint = remoteEndpoint ?? .unixSocket(path: remoteSocketPath ?? host.remoteSocketPath)
+        let socketPath = resolvedEndpoint.socketPath ?? ""
+        let tcpEndpoint = resolvedEndpoint.tcpEndpoint ?? ""
         return source
             .replacingOccurrences(
                 of: #"const SOCKET_PATH = process.env.CODEISLAND_SOCKET_PATH || "/tmp/codeisland.sock";"#,
                 with: #"const SOCKET_PATH = \#(jsonStringLiteral(socketPath));"#
+            )
+            .replacingOccurrences(
+                of: #"const SOCKET_PATH = process.env.CODEISLAND_SOCKET_PATH || defaultSocketPath();"#,
+                with: #"const SOCKET_PATH = \#(jsonStringLiteral(socketPath));"#
+            )
+            .replacingOccurrences(
+                of: #"const TCP_ENDPOINT = process.env.CODEISLAND_TCP_ENDPOINT || "";"#,
+                with: #"const TCP_ENDPOINT = \#(jsonStringLiteral(tcpEndpoint));"#
             )
             .replacingOccurrences(
                 of: #"const REMOTE_HOST_ID = process.env.CODEISLAND_REMOTE_HOST_ID || "";"#,
@@ -1030,7 +1338,7 @@ print(" · ".join(parts))
     }
 }
 
-private extension RemoteCommandResult {
+extension RemoteCommandResult {
     var stderrSummary: String {
         let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "unknown error" : trimmed

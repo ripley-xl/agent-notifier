@@ -1,6 +1,6 @@
 import XCTest
 import SQLite3
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 /// Micro-benchmarks measuring per-call cost of hot-path helpers I added in
 /// the Apr 2026 session-monitoring overhaul. These assert only a generous

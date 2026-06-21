@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 /// `ZELLIJ_PANE_ID` env shape varies across Zellij versions: bare integer, "terminal_N"
 /// prefix (Zellij's `PaneId::Display` impl), or "plugin_N" (plugin pane — agents don't

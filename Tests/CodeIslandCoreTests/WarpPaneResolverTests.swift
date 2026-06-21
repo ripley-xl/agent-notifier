@@ -1,6 +1,6 @@
 import XCTest
 import SQLite3
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 final class WarpPaneResolverTests: XCTestCase {
 

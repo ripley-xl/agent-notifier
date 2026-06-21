@@ -1,6 +1,6 @@
 import XCTest
-@testable import CodeIsland
-@testable import CodeIslandCore
+@testable import AgentNotifier
+@testable import AgentNotifierCore
 
 /// Issue #209 — Codex plan-mode `item/tool/requestUserInput` requests must reach
 /// the popup (they used to be dropped because only `.notification` was handled).

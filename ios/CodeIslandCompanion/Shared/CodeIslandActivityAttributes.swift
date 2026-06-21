@@ -25,7 +25,7 @@ struct CodeIslandSessionActivityPreview: Codable, Hashable, Identifiable {
     }
 
     var sourceLabel: String {
-        source.isEmpty ? "CodeIsland" : source.uppercased()
+        source.isEmpty ? "NOTIFIER" : source.uppercased()
     }
 }
 
@@ -55,7 +55,7 @@ struct CodeIslandActivityAttributes: ActivityAttributes {
         }
 
         var sourceLabel: String {
-            source.isEmpty ? "CodeIsland" : source.uppercased()
+            source.isEmpty ? "NOTIFIER" : source.uppercased()
         }
 
         var compactStatusLabel: String {

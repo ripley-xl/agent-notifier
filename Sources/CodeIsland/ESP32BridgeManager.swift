@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import os
 import Security
-import CodeIslandCore
+import AgentNotifierCore
 
 enum BuddyWritePriority: Int, Comparable {
     case auxiliary = 0

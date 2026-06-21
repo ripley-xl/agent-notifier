@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 import SwiftUI
-import CodeIslandCore
+import AgentNotifierCore
 
 extension AppState {
     /// Session ID prefix applied to Codex threads surfaced via the app-server.
@@ -83,7 +83,7 @@ extension AppState {
         do {
             try client.start()
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
-            try client.initializeHandshake(clientName: "CodeIsland", clientVersion: version)
+            try client.initializeHandshake(clientName: "Agent Notifier", clientVersion: version)
         } catch {
             client.stop()
             return
@@ -99,6 +99,21 @@ extension AppState {
 
     private func removeCodexAppServerSessions() {
         let stale = sessions.keys.filter { $0.hasPrefix(AppState.codexAppSessionPrefix) }
+        let staleSet = Set(stale)
+        var removedQuestions: [QuestionRequest] = []
+        questionQueue.removeAll { request in
+            guard request.isCodexAppServer,
+                  let sessionId = request.event.sessionId,
+                  staleSet.contains(sessionId) else {
+                return false
+            }
+            removedQuestions.append(request)
+            return true
+        }
+        for request in removedQuestions {
+            request.resolveCodexAppServer(nil)
+            onQuestionResolved?(request)
+        }
         for id in stale {
             sessions.removeValue(forKey: id)
         }
@@ -232,6 +247,7 @@ extension AppState {
             }
             SoundManager.shared.handleEvent("PermissionRequest")
         }
+        onQuestionQueued?(request)
         refreshDerivedState()
     }
 
@@ -240,9 +256,16 @@ extension AppState {
     private func applyCodexServerRequestResolvedNotification(params: [String: AnyCodableLike]) {
         guard let threadId = params["threadId"]?.asString else { return }
         let sessionId = AppState.codexAppSessionPrefix + threadId
-        let before = questionQueue.count
-        questionQueue.removeAll { $0.isCodexAppServer && $0.event.sessionId == sessionId }
-        guard questionQueue.count != before else { return }
+        var removedQuestions: [QuestionRequest] = []
+        questionQueue.removeAll { request in
+            guard request.isCodexAppServer && request.event.sessionId == sessionId else { return false }
+            removedQuestions.append(request)
+            return true
+        }
+        guard !removedQuestions.isEmpty else { return }
+        for request in removedQuestions {
+            onQuestionResolved?(request)
+        }
 
         if sessions[sessionId]?.status == .waitingQuestion {
             sessions[sessionId]?.status = .processing

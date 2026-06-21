@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 /// Regression coverage for #182: verifyAndRepair must respect a user who
 /// deleted some hook events by hand instead of silently re-adding them. The

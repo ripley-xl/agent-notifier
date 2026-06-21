@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIslandCore
+@testable import AgentNotifierCore
 
 /// Verifies the bridge → reducer → SessionSnapshot path correctly captures terminal
 /// multiplexer / fork hints (Zellij, WezTerm, Kaku) so TerminalActivator can use them

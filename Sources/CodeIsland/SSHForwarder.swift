@@ -20,7 +20,14 @@ final class SSHForwarder {
 
     private var process: Process?
     private var stderrPipe: Pipe?
+    private var loopbackBridge: LocalTCPUnixBridge?
     private var generation: UInt64 = 0
+    private(set) var remoteEndpoint: RemoteHookEndpoint?
+
+    private enum TunnelMode: Equatable {
+        case unix
+        case tcpLoopback(localPort: UInt16, remotePort: UInt16, remainingRemotePorts: [UInt16])
+    }
 
     func connect(host: RemoteHost, localSocketPath: String, remoteSocketPath: String) {
         disconnect()
@@ -33,6 +40,7 @@ final class SSHForwarder {
 
         generation &+= 1
         let currentGeneration = generation
+        remoteEndpoint = nil
         status = .connecting
 
         // Remove any stale remote socket left over from a previous tunnel before
@@ -57,7 +65,8 @@ final class SSHForwarder {
                     host: host,
                     localSocketPath: localSocketPath,
                     remoteSocketPath: remoteSocketPath,
-                    generation: currentGeneration
+                    generation: currentGeneration,
+                    mode: .unix
                 )
             }
         }
@@ -65,10 +74,21 @@ final class SSHForwarder {
 
     /// Launch the long-lived `ssh -N -R` tunnel process. Always invoked on the main
     /// actor, after `runCleanup` has cleared any leftover remote socket.
-    private func startTunnel(host: RemoteHost, localSocketPath: String, remoteSocketPath: String, generation currentGeneration: UInt64) {
+    private func startTunnel(
+        host: RemoteHost,
+        localSocketPath: String,
+        remoteSocketPath: String,
+        generation currentGeneration: UInt64,
+        mode: TunnelMode
+    ) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = buildArguments(host: host, localSocketPath: localSocketPath, remoteSocketPath: remoteSocketPath)
+        switch mode {
+        case .unix:
+            process.arguments = Self.tunnelArguments(host: host, localSocketPath: localSocketPath, remoteSocketPath: remoteSocketPath)
+        case .tcpLoopback(let localPort, let remotePort, _):
+            process.arguments = Self.tcpFallbackArguments(host: host, localPort: localPort, remotePort: remotePort)
+        }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.environment = buildEnvironment(host: host)
@@ -81,6 +101,7 @@ final class SSHForwarder {
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.generation == currentGeneration else { return }
+                guard self.process === proc else { return }
                 // Release the stderr pipe/handler the moment the child exits. If we leave the
                 // readabilityHandler registered, the closed FD keeps getting poked and the
                 // handler is invoked in a tight loop, pinning CPU at 100% when ssh disconnects.
@@ -89,29 +110,64 @@ final class SSHForwarder {
                 self.process = nil
                 if case .disconnected = self.status { return }
                 let code = proc.terminationStatus
-                self.status = .failed("ssh exited (\(code))")
+                self.handleTunnelFailure(
+                    "ssh exited (\(code))",
+                    host: host,
+                    localSocketPath: localSocketPath,
+                    remoteSocketPath: remoteSocketPath,
+                    generation: currentGeneration,
+                    mode: mode
+                )
             }
         }
 
         do {
             try process.run()
             self.process = process
-            startStderrMonitor(stderr, generation: currentGeneration)
+            startStderrMonitor(
+                stderr,
+                generation: currentGeneration,
+                host: host,
+                localSocketPath: localSocketPath,
+                remoteSocketPath: remoteSocketPath,
+                mode: mode
+            )
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak process] in
                 guard let self else { return }
                 guard self.generation == currentGeneration else { return }
                 guard let process else { return }
+                guard self.process === process else { return }
                 if process.isRunning {
+                    switch mode {
+                    case .unix:
+                        self.remoteEndpoint = .unixSocket(path: remoteSocketPath)
+                    case .tcpLoopback(_, let remotePort, _):
+                        self.remoteEndpoint = .tcpLoopback(host: "127.0.0.1", port: remotePort)
+                    }
                     self.status = .connected
                 } else if case .connecting = self.status {
-                    self.status = .failed("ssh exited (\(process.terminationStatus))")
+                    self.handleTunnelFailure(
+                        "ssh exited (\(process.terminationStatus))",
+                        host: host,
+                        localSocketPath: localSocketPath,
+                        remoteSocketPath: remoteSocketPath,
+                        generation: currentGeneration,
+                        mode: mode
+                    )
                 }
             }
         } catch {
             self.process = nil
             self.stderrPipe = nil
-            status = .failed("ssh launch failed")
+            handleTunnelFailure(
+                "ssh launch failed",
+                host: host,
+                localSocketPath: localSocketPath,
+                remoteSocketPath: remoteSocketPath,
+                generation: currentGeneration,
+                mode: mode
+            )
         }
     }
 
@@ -128,6 +184,113 @@ final class SSHForwarder {
             status = .disconnected
         }
         self.process = nil
+        loopbackBridge?.stop()
+        loopbackBridge = nil
+        remoteEndpoint = nil
+    }
+
+    private func handleTunnelFailure(
+        _ message: String,
+        host: RemoteHost,
+        localSocketPath: String,
+        remoteSocketPath: String,
+        generation currentGeneration: UInt64,
+        mode: TunnelMode
+    ) {
+        stderrPipe?.fileHandleForReading.readabilityHandler = nil
+        stderrPipe = nil
+        if process?.isRunning == true {
+            process?.terminate()
+        }
+        process = nil
+
+        let shouldTryFallback = Self.shouldTryFallbackAfterTunnelFailure(status: status)
+        switch mode {
+        case .unix:
+            if shouldTryFallback {
+                startTCPFallback(
+                    host: host,
+                    localSocketPath: localSocketPath,
+                    remoteSocketPath: remoteSocketPath,
+                    generation: currentGeneration,
+                    remotePorts: Self.tcpFallbackRemotePortCandidates(host: host)
+                )
+            } else {
+                failTunnel(message)
+            }
+        case .tcpLoopback(_, _, let remainingRemotePorts):
+            if shouldTryFallback, !remainingRemotePorts.isEmpty {
+                startTCPFallback(
+                    host: host,
+                    localSocketPath: localSocketPath,
+                    remoteSocketPath: remoteSocketPath,
+                    generation: currentGeneration,
+                    remotePorts: remainingRemotePorts
+                )
+            } else {
+                failTunnel(message)
+            }
+        }
+    }
+
+    private func failTunnel(_ message: String) {
+        loopbackBridge?.stop()
+        loopbackBridge = nil
+        remoteEndpoint = nil
+        status = .failed(message)
+    }
+
+    static func shouldTryFallbackAfterTunnelFailure(status: Status) -> Bool {
+        if case .connecting = status {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func terminateTunnelProcessForSmoke() -> Bool {
+        guard let process, process.isRunning else { return false }
+        process.terminate()
+        return true
+    }
+
+    private func startTCPFallback(
+        host: RemoteHost,
+        localSocketPath: String,
+        remoteSocketPath: String,
+        generation currentGeneration: UInt64,
+        remotePorts: [UInt16]
+    ) {
+        guard self.generation == currentGeneration else { return }
+        guard case .connecting = status else { return }
+        guard let remotePort = remotePorts.first else {
+            loopbackBridge?.stop()
+            loopbackBridge = nil
+            status = .failed("ssh tcp fallback exhausted")
+            return
+        }
+
+        do {
+            let bridge = loopbackBridge ?? LocalTCPUnixBridge(unixSocketPath: localSocketPath)
+            let localPort = try bridge.start()
+            loopbackBridge = bridge
+            startTunnel(
+                host: host,
+                localSocketPath: localSocketPath,
+                remoteSocketPath: remoteSocketPath,
+                generation: currentGeneration,
+                mode: .tcpLoopback(
+                    localPort: localPort,
+                    remotePort: remotePort,
+                    remainingRemotePorts: Array(remotePorts.dropFirst())
+                )
+            )
+        } catch {
+            loopbackBridge?.stop()
+            loopbackBridge = nil
+            remoteEndpoint = nil
+            status = .failed("tcp fallback failed")
+        }
     }
 
     /// Remove a stale Unix-domain socket on the remote host before forwarding by
@@ -157,10 +320,16 @@ final class SSHForwarder {
 
     /// Build SSH arguments that remove a stale remote socket file.
     /// Extracted for testability.  See `cleanupStaleRemoteSocket`.
-    static func cleanupArguments(host: RemoteHost, remoteSocketPath: String) -> [String] {
+    static func cleanupArguments(
+        host: RemoteHost,
+        remoteSocketPath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
         var args: [String] = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
         ]
         if let port = host.port {
             args += ["-p", String(port)]
@@ -169,20 +338,29 @@ final class SSHForwarder {
         if !trimmedIdentity.isEmpty {
             args += ["-i", trimmedIdentity]
         }
+        args += RemoteSSHArguments.sanitizedExtraArguments(host.extraSSHArguments)
+        args += RemoteSmokeSSHArguments.arguments(environment: environment)
         args += [host.sshTarget, "rm", "-f", remoteSocketPath]
         return args
     }
 
-    private func buildArguments(host: RemoteHost, localSocketPath: String, remoteSocketPath: String) -> [String] {
+    static func tunnelArguments(
+        host: RemoteHost,
+        localSocketPath: String,
+        remoteSocketPath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
         var args: [String] = [
             "-N",
             "-T",
             "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "ForwardAgent=no",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2",
             "-o", "StreamLocalBindUnlink=yes",
-            "-o", "StreamLocalBindMask=0000",
+            "-o", "StreamLocalBindMask=0177",
             // Never reuse or spawn a multiplexing master connection (#190): a shared
             // ControlMaster makes `ssh -N` hand the forward to the master and exit 0
             // immediately, which we'd misread as a failed tunnel. Force a dedicated
@@ -200,9 +378,61 @@ final class SSHForwarder {
             args += ["-i", trimmedIdentity]
         }
 
+        args += RemoteSSHArguments.sanitizedExtraArguments(host.extraSSHArguments)
+        args += RemoteSmokeSSHArguments.arguments(environment: environment)
         args += ["-R", "\(remoteSocketPath):\(localSocketPath)"]
         args.append(host.sshTarget)
         return args
+    }
+
+    static func tcpFallbackArguments(
+        host: RemoteHost,
+        localPort: UInt16,
+        remotePort: UInt16,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        var args: [String] = [
+            "-N",
+            "-T",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+        ]
+
+        if let port = host.port {
+            args += ["-p", String(port)]
+        }
+
+        let trimmedIdentity = host.identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedIdentity.isEmpty {
+            args += ["-i", trimmedIdentity]
+        }
+
+        args += RemoteSSHArguments.sanitizedExtraArguments(host.extraSSHArguments)
+        args += RemoteSmokeSSHArguments.arguments(environment: environment)
+        args += ["-R", "127.0.0.1:\(remotePort):127.0.0.1:\(localPort)"]
+        args.append(host.sshTarget)
+        return args
+    }
+
+    static func tcpFallbackRemotePortCandidates(host: RemoteHost) -> [UInt16] {
+        let key = "\(host.id)|\(host.sshTarget)"
+        var hash: UInt32 = 2_166_136_261
+        for byte in key.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 16_777_619
+        }
+        let rangeStart = 41_000
+        let rangeSize = 20_000
+        let offset = Int(hash % UInt32(rangeSize))
+        return (0..<5).map { step in
+            UInt16(rangeStart + ((offset + step) % rangeSize))
+        }
     }
 
     /// Merge the host-specific SSH_AUTH_SOCK (if any) into the spawn environment so
@@ -219,7 +449,14 @@ final class SSHForwarder {
         return env
     }
 
-    private func startStderrMonitor(_ pipe: Pipe, generation: UInt64) {
+    private func startStderrMonitor(
+        _ pipe: Pipe,
+        generation: UInt64,
+        host: RemoteHost,
+        localSocketPath: String,
+        remoteSocketPath: String,
+        mode: TunnelMode
+    ) {
         let handle = pipe.fileHandleForReading
         handle.readabilityHandler = { [weak self] fileHandle in
             let data = fileHandle.availableData
@@ -231,7 +468,14 @@ final class SSHForwarder {
                 guard let self else { return }
                 guard self.generation == generation else { return }
                 if case .connecting = self.status {
-                    self.status = .failed(message)
+                    self.handleTunnelFailure(
+                        message,
+                        host: host,
+                        localSocketPath: localSocketPath,
+                        remoteSocketPath: remoteSocketPath,
+                        generation: generation,
+                        mode: mode
+                    )
                 }
             }
         }

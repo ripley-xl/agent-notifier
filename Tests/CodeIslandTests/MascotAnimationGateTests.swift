@@ -1,5 +1,5 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
 
 @MainActor
 final class MascotAnimationGateTests: XCTestCase {

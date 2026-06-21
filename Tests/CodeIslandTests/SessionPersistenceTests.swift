@@ -1,7 +1,32 @@
 import XCTest
-@testable import CodeIsland
+@testable import AgentNotifier
+import AgentNotifierCore
 
 final class SessionPersistenceTests: XCTestCase {
+    func testRemoteSessionsAreNotPersistedAcrossAppLaunches() {
+        var local = SessionSnapshot(startTime: Date(timeIntervalSince1970: 100))
+        local.cwd = "/tmp/local"
+        local.source = "claude"
+        local.lastUserPrompt = "work locally"
+        local.lastActivity = Date(timeIntervalSince1970: 120)
+
+        var remote = SessionSnapshot(startTime: Date(timeIntervalSince1970: 200))
+        remote.cwd = "/work/remote"
+        remote.source = "claude"
+        remote.remoteHostId = "host-a"
+        remote.remoteHostName = "anydev"
+        remote.lastUserPrompt = "work remotely"
+        remote.lastActivity = Date(timeIntervalSince1970: 220)
+
+        let persisted = SessionPersistence.persistedSessions(from: [
+            "local-session": local,
+            "remote:host-a:shared-session": remote,
+        ])
+
+        XCTAssertEqual(persisted.map(\.sessionId), ["local-session"])
+        XCTAssertEqual(persisted.first?.cwd, "/tmp/local")
+    }
+
     func testPersistedSessionDecodesWithoutCliStartTimeForBackwardCompatibility() throws {
         let json = """
         {

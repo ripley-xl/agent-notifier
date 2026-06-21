@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import CoreBluetooth
 import os
-import CodeIslandCore
+import AgentNotifierCore
 
 @MainActor
 final class AppleCompanionBluetoothPeripheral: NSObject, ObservableObject {
@@ -86,7 +86,7 @@ final class AppleCompanionBluetoothPeripheral: NSObject, ObservableObject {
 
         peripheralManager.startAdvertising([
             CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID],
-            CBAdvertisementDataLocalNameKey: "CodeIsland"
+            CBAdvertisementDataLocalNameKey: "Agent Notifier"
         ])
         advertising = true
     }

@@ -1,5 +1,5 @@
 import SwiftUI
-import CodeIslandCore
+import AgentNotifierCore
 
 enum NotchWidthMetrics {
     static func effectiveNotchWidth(notchW: CGFloat, collapsedWidthScale: Int) -> CGFloat {
@@ -1894,6 +1894,9 @@ private struct SessionCard: View {
     @State private var failureShakeOffset: CGFloat = 0
     @State private var jumpValidationTask: Task<Void, Never>?
     @State private var showApprovalDetails = false
+    @State private var remotePromptText = ""
+    @State private var remotePromptSending = false
+    @State private var remotePromptMessage: String?
     @AppStorage(SettingsKey.contentFontSize) private var contentFontSize = SettingsDefaults.contentFontSize
     @AppStorage(SettingsKey.aiMessageLines) private var aiMessageLines = SettingsDefaults.aiMessageLines
     @AppStorage(SettingsKey.showAgentDetails) private var showAgentDetails = SettingsDefaults.showAgentDetails
@@ -1904,6 +1907,12 @@ private struct SessionCard: View {
         appState.permissionQueue.firstIndex { ($0.event.sessionId ?? "default") == sessionId }
     }
     private var isActiveApproval: Bool { approvalQueueIndex == 0 }
+    private var canSendRemotePrompt: Bool {
+        if case .success = RemoteControlTarget.resolve(session: session) {
+            return true
+        }
+        return false
+    }
     private var statusNameColor: Color {
         if session.status == .idle && session.interrupted {
             return Color(red: 1.0, green: 0.45, blue: 0.35)
@@ -2130,6 +2139,10 @@ private struct SessionCard: View {
                 }
                 .padding(.leading, 4)
             }
+
+                if canSendRemotePrompt {
+                    remotePromptComposer
+                }
             } // end Column 2 VStack
         } // end HStack
         .padding(.horizontal, 16)
@@ -2184,6 +2197,76 @@ private struct SessionCard: View {
                 await runJumpFailureShakeAnimation()
             case .cancelled:
                 return
+            }
+        }
+    }
+
+    private var remotePromptComposer: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: max(10, fontSize - 1), weight: .semibold))
+                    .foregroundStyle(Color(red: 0.3, green: 0.85, blue: 0.58).opacity(0.9))
+                TextField(L10n.shared["remote_prompt_placeholder"], text: $remotePromptText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: max(10.5, fontSize), design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .disabled(remotePromptSending)
+                    .onSubmit { sendRemotePrompt() }
+                Button(action: sendRemotePrompt) {
+                    Image(systemName: remotePromptSending ? "hourglass" : "paperplane.fill")
+                        .font(.system(size: max(10, fontSize - 1), weight: .semibold))
+                        .foregroundStyle(.white.opacity(remotePromptCanSubmit ? 0.95 : 0.35))
+                        .frame(width: 24, height: 22)
+                        .background(
+                            Circle()
+                                .fill(Color(red: 0.18, green: 0.42, blue: 0.28).opacity(remotePromptCanSubmit ? 0.9 : 0.35))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!remotePromptCanSubmit)
+                .help(L10n.shared["remote_prompt_send_tooltip"])
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.white.opacity(0.055))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+            )
+
+            if let remotePromptMessage, !remotePromptMessage.isEmpty {
+                Text(remotePromptMessage)
+                    .font(.system(size: max(9, fontSize - 2), weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.42))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 4)
+            }
+        }
+    }
+
+    private var remotePromptCanSubmit: Bool {
+        !remotePromptSending
+            && !remotePromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func sendRemotePrompt() {
+        let prompt = remotePromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !remotePromptSending else { return }
+        remotePromptSending = true
+        remotePromptMessage = nil
+        Task {
+            let result = await appState.sendRemotePrompt(sessionId: sessionId, prompt: prompt)
+            await MainActor.run {
+                remotePromptSending = false
+                remotePromptMessage = result.ok ? L10n.shared["remote_prompt_sent"] : result.message
+                if result.ok {
+                    remotePromptText = ""
+                }
             }
         }
     }
